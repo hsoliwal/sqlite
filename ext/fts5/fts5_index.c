@@ -308,14 +308,6 @@ int sqlite3Fts5Corrupt() { return SQLITE_CORRUPT_VTAB; }
 #endif
 
 
-/*
-** Each time a blob is read from the %_data table, it is padded with this
-** many zero bytes. This makes it easier to decode the various record formats
-** without overreading if the records are corrupt.
-*/
-#define FTS5_DATA_ZERO_PADDING 8
-#define FTS5_DATA_PADDING 20
-
 typedef struct Fts5Data Fts5Data;
 typedef struct Fts5DlidxIter Fts5DlidxIter;
 typedef struct Fts5DlidxLvl Fts5DlidxLvl;
@@ -366,6 +358,7 @@ struct Fts5Index {
   /* Error state. */
   int rc;                         /* Current error code */
   int flushRc;
+  int bInSync;                    /* True while inside sqlite3Fts5IndexSync() */
 
   /* State used by the fts5DataXXX() functions. */
   sqlite3_blob *pReader;          /* RO incr-blob open on %_data table */
@@ -378,6 +371,8 @@ struct Fts5Index {
   int nRead;                      /* Total number of blocks read */
 
   sqlite3_stmt *pDeleteFromIdx;
+  sqlite3_stmt *pIdxKeyUpdate;    /* UPDATE %_idx SET term WHERE (segid,pgno) */
+  sqlite3_stmt *pIdxClearDlidx;   /* UPDATE %_idx SET pgno=pgno&~1 WHERE ... */
 
   sqlite3_stmt *pDataVersion;
   i64 iStructVersion;             /* data_version when pStruct read */
@@ -1106,6 +1101,7 @@ static void fts5StructureMakeWritable(int *pRc, Fts5Structure **pp){
       for(i=0; i<p->nLevel; i++){
         Fts5StructureLevel *pLvl = &pNew->aLevel[i];
         nByte = sizeof(Fts5StructureSegment) * pNew->aLevel[i].nSeg;
+        if( nByte==0 ) continue;  /* An empty level has no aSeg[] array */
         pLvl->aSeg = (Fts5StructureSegment*)sqlite3Fts5MallocZero(pRc, nByte);
         if( pLvl->aSeg==0 ){
           for(i=0; i<p->nLevel; i++){
@@ -1118,8 +1114,8 @@ static void fts5StructureMakeWritable(int *pRc, Fts5Structure **pp){
       }
       p->nRef--;
       pNew->nRef = 1;
+      *pp = pNew;
     }
-    *pp = pNew;
   }
 }
 
@@ -2295,6 +2291,12 @@ static void fts5SegIterNext_None(
       int nTerm = 0;
       int nList;
       sqlite3Fts5HashScanNext(p->pHash);
+      /* Advancing the scan finalizes the size field of the position list
+      ** just stepped over (see sqlite3Fts5HashScanEntry()), so it can no
+      ** longer be appended to. Clear the bDelete flag here for the same
+      ** reason it is cleared in fts5SegIterHashInit(): to prevent a
+      ** subsequent write from appending to a finalized posting. */
+      p->bDelete = 0;
       sqlite3Fts5HashScanEntry(p->pHash, &zTerm, &nTerm, &pList, &nList);
       if( pList==0 ) goto next_none_eof;
       pIter->pLeaf->p = (u8*)pList;
@@ -2372,6 +2374,8 @@ static void fts5SegIterNext(
     assert( (pIter->flags & FTS5_SEGITER_ONETERM) || pbNewTerm );
     if( 0==(pIter->flags & FTS5_SEGITER_ONETERM) ){
       sqlite3Fts5HashScanNext(p->pHash);
+      /* See the comment on the same assignment in fts5SegIterNext_None(). */
+      p->bDelete = 0;
       sqlite3Fts5HashScanEntry(p->pHash, &zTerm, &nTerm, &pList, &nList);
     }
     if( pList==0 ){
@@ -2413,7 +2417,10 @@ static void fts5SegIterNext(
         bNewTerm = 1;
       }
       assert_nc( iOff<pLeaf->szLeaf );
-      if( iOff>pLeaf->szLeaf ){
+      if( iOff>=pLeaf->szLeaf ){
+        /* If iOff==szLeaf then the first rowid offset in the page header
+        ** (or the first term offset) points at the page footer, and
+        ** pIter->iLeafOffset still has its value from the previous page. */
         FTS5_CORRUPT_ITER(p, pIter);
         return;
       }
@@ -2524,7 +2531,7 @@ static void fts5SegIterReverse(Fts5Index *p, Fts5SegIter *pIter){
     pIter->iLeafPgno = pgnoLast;
     if( p->rc==SQLITE_OK ){
       iOff = fts5LeafFirstRowidOff(pLast);
-      if( iOff>pLast->szLeaf ){
+      if( iOff>=pLast->szLeaf ){
         FTS5_CORRUPT_ITER(p, pIter);
         return;
       }
@@ -3543,14 +3550,6 @@ struct PoslistCallbackCtx {
   int eState;                     /* See above */
 };
 
-typedef struct PoslistOffsetsCtx PoslistOffsetsCtx;
-struct PoslistOffsetsCtx {
-  Fts5Buffer *pBuf;               /* Append to this buffer */
-  Fts5Colset *pColset;            /* Restrict matches to this column */
-  int iRead;
-  int iWrite;
-};
-
 /*
 ** TODO: Make this more efficient!
 */
@@ -3562,36 +3561,63 @@ static int fts5IndexColsetTest(Fts5Colset *pColset, int iCol){
   return 0;
 }
 
+
+/*
+** pCtx->iRead and pCtx->iWrite hold the last column number read from the
+** input and written to the output, respectively. They carry the state
+** across calls, since a list may be split over more than one chunk.
+*/
+typedef struct PoslistOffsetsCtx PoslistOffsetsCtx;
+struct PoslistOffsetsCtx {
+  Fts5Buffer *pBuf;               /* Append to this buffer */
+  Fts5Colset *pColset;            /* Restrict matches to this column */
+  i64 iRead;                      /* Last column value read */
+  i64 iWrite;                     /* Last column value output */
+};
+
+/*
+** This is an fts5ChunkIterate() callback used by fts5SegiterPoslist() to
+** filter the position list of a detail=column table according to a
+** column-set. pContext points to a PoslistOffsetsCtx object.
+**
+** For a detail=column table, the "position list" is a list of the columns
+** in which the term appears. Each column number is stored as a varint
+** equal to 2 plus the difference between it and the previous column
+** number in the list (or 0, for the first entry). Each call to this
+** function processes one chunk (nChunk bytes at pChunk) of the list.
+*/
 static void fts5PoslistOffsetsCallback(
-  Fts5Index *pUnused, 
+  Fts5Index *p, 
   void *pContext, 
   const u8 *pChunk, int nChunk
 ){
   PoslistOffsetsCtx *pCtx = (PoslistOffsetsCtx*)pContext;
-  UNUSED_PARAM(pUnused);
   assert_nc( nChunk>=0 );
   if( nChunk>0 ){
+    int nCol = p->pConfig->nCol;
     int i = 0;
     while( i<nChunk ){
-      int iVal;
+      u32 iVal;
       i += fts5GetVarint32(&pChunk[i], iVal);
-      iVal += pCtx->iRead - 2;
-      pCtx->iRead = iVal;
-      if( fts5IndexColsetTest(pCtx->pColset, iVal) ){
-        fts5BufferSafeAppendVarint(pCtx->pBuf, iVal + 2 - pCtx->iWrite);
-        pCtx->iWrite = iVal;
+      pCtx->iRead += ((i64)iVal - 2);
+      if( i>nChunk || iVal<2 || pCtx->iRead>=nCol ){
+        FTS5_CORRUPT_IDX(p);
+        break;
+      }
+      if( fts5IndexColsetTest(pCtx->pColset, pCtx->iRead) ){
+        fts5BufferSafeAppendVarint(pCtx->pBuf, pCtx->iRead + 2 - pCtx->iWrite);
+        pCtx->iWrite = pCtx->iRead;
       }
     }
   }
 }
 
 static void fts5PoslistFilterCallback(
-  Fts5Index *pUnused,
+  Fts5Index *p,
   void *pContext, 
   const u8 *pChunk, int nChunk
 ){
   PoslistCallbackCtx *pCtx = (PoslistCallbackCtx*)pContext;
-  UNUSED_PARAM(pUnused);
   assert_nc( nChunk>=0 );
   if( nChunk>0 ){
     /* Search through to find the first varint with value 1. This is the
@@ -3614,6 +3640,10 @@ static void fts5PoslistFilterCallback(
       while( i<nChunk && pChunk[i]!=0x01 ){
         fts5IndexSkipVarint(pChunk, i);
       }
+      if( i>nChunk ){
+        FTS5_CORRUPT_IDX(p);
+        break;
+      }
       if( pCtx->eState ){
         fts5BufferSafeAppendBlob(pCtx->pBuf, &pChunk[iStart], i-iStart);
       }
@@ -3625,6 +3655,10 @@ static void fts5PoslistFilterCallback(
           pCtx->eState = 2;
         }else{
           fts5FastGetVarint32(pChunk, i, iCol);
+          if( i>nChunk ){
+            FTS5_CORRUPT_IDX(p);
+            break; 
+          }
           pCtx->eState = fts5IndexColsetTest(pCtx->pColset, iCol);
           if( pCtx->eState ){
             fts5BufferSafeAppendBlob(pCtx->pBuf, &pChunk[iStart], i-iStart);
@@ -3749,8 +3783,10 @@ static void fts5IndexExtractColset(
     int i = 0;
     int iCurrent = 0;
 
-    if( pColset->nCol>1 && sqlite3Fts5BufferSize(pRc, &pIter->poslist, nPos) ){
-      return;
+    if( pColset->nCol>1 ){
+      int nByte = nPos + FTS5_DATA_ZERO_PADDING;
+      if( sqlite3Fts5BufferSize(pRc, &pIter->poslist, nByte) ) return;
+      memset(&pIter->poslist.p[nPos], 0, FTS5_DATA_ZERO_PADDING);
     }
 
     while( 1 ){
@@ -3787,6 +3823,11 @@ static void fts5IndexExtractColset(
       if( iCurrent & 0x80 ){
         p--;
         p += fts5GetVarint32(p, iCurrent);
+      }
+      if( p>pEnd ){
+        /* The position list ends part way through a column number */
+        FTS5_CORRUPT_IDX(pIter->pIndex);
+        return;
       }
     }
   }
@@ -4485,6 +4526,7 @@ static void fts5WriteFlushLeaf(Fts5Index *p, Fts5SegWriter *pWriter){
 
   /* Set the szLeaf header field. */
   assert( 0==fts5GetU16(&pPage->buf.p[2]) );
+  assert_nc( pPage->buf.n<=0xFFFF );
   fts5PutU16(&pPage->buf.p[2], (u16)pPage->buf.n);
 
   if( pWriter->bFirstTermInPage ){
@@ -4574,6 +4616,11 @@ static void fts5WriteAppendTerm(
       int n = nTerm;
       if( pPage->term.n ){
         n = 1 + fts5PrefixCompress(nMin, pPage->term.p, pTerm);
+        if( n>nTerm ){
+          /* This occurs only if terms are out of order. */
+          FTS5_CORRUPT_IDX(p);
+          return;
+        }
       }
       fts5WriteBtreeTerm(p, pWriter, n, pTerm);
       if( p->rc!=SQLITE_OK ) return;
@@ -5202,6 +5249,66 @@ static void fts5SecureDeleteIdxEntry(
 }
 
 /*
+** Execute the SQL statement:
+**
+**    UPDATE %_idx SET term=$pKey WHERE (segid, (pgno/2)) = ($iSegid, $iPgno);
+**
+** This is used when a secure-delete operation removes the first term from
+** a segment leaf page that contains other terms. The %_idx key for the
+** page is a prefix of the removed term, so it is replaced with a key
+** derived from the new first term on the page.
+*/
+static void fts5SecureUpdateIdxEntry(
+  Fts5Index *p,                   /* FTS5 backend object */
+  int iSegid,                     /* Id of segment */
+  int iPgno,                      /* Page number within segment */
+  const u8 *pKey, int nKey        /* New key */
+){
+  assert( iPgno!=1 );
+  if( p->rc==SQLITE_OK && p->pIdxKeyUpdate==0 ){
+    fts5IndexPrepareStmt(p, &p->pIdxKeyUpdate, sqlite3_mprintf(
+        "UPDATE OR FAIL '%q'.'%q_idx' SET term=?1 "
+        "WHERE (segid, (pgno/2)) = (?2, ?3)",
+        p->pConfig->zDb, p->pConfig->zName
+    ));
+  }
+  if( p->rc==SQLITE_OK ){
+    sqlite3_bind_blob(p->pIdxKeyUpdate, 1, pKey, nKey, SQLITE_STATIC);
+    sqlite3_bind_int(p->pIdxKeyUpdate, 2, iSegid);
+    sqlite3_bind_int(p->pIdxKeyUpdate, 3, iPgno);
+    sqlite3_step(p->pIdxKeyUpdate);
+    p->rc = sqlite3_reset(p->pIdxKeyUpdate);
+    sqlite3_bind_null(p->pIdxKeyUpdate, 1);
+  }
+}
+
+/*
+** Execute the SQL statement:
+**
+**    UPDATE %_idx SET pgno=(pgno & ~1) 
+**    WHERE (segid, (pgno/2)) = ($iSegid, $iPgno);
+*/
+static void fts5SecureClearDlidxFlag(
+  Fts5Index *p,                   /* FTS5 backend object */
+  int iSegid,                     /* Id of segment */
+  int iPgno                       /* Page number within segment */
+){
+  if( p->rc==SQLITE_OK && p->pIdxClearDlidx==0 ){
+    fts5IndexPrepareStmt(p, &p->pIdxClearDlidx, sqlite3_mprintf(
+        "UPDATE '%q'.'%q_idx' SET pgno=(pgno & ~1) "
+        "WHERE (segid, (pgno/2)) = (?1, ?2)",
+        p->pConfig->zDb, p->pConfig->zName
+    ));
+  }
+  if( p->rc==SQLITE_OK ){
+    sqlite3_bind_int(p->pIdxClearDlidx, 1, iSegid);
+    sqlite3_bind_int(p->pIdxClearDlidx, 2, iPgno);
+    sqlite3_step(p->pIdxClearDlidx);
+    p->rc = sqlite3_reset(p->pIdxClearDlidx);
+  }
+}
+
+/*
 ** This is called when a secure-delete operation removes a position-list
 ** that overflows onto segment page iPgno of segment pSeg. This function
 ** rewrites node iPgno, and possibly one or more of its right-hand peers,
@@ -5371,7 +5478,10 @@ static void fts5DoSecureDelete(
     }else{
       iStart = fts5GetU16(&aPg[0]);
     }
-    if( iStart>nPg ){
+    if( iStart>=iPgIdx || pSeg->iLeafOffset>iPgIdx ){
+      /* The rowid of the entry being removed, and the start of its position
+      ** list, must be within the leaf content, which ends at szLeaf (iPgIdx).
+      ** The page footer follows. */
       FTS5_CORRUPT_IDX(p);
       sqlite3_free(aIdx);
       return;
@@ -5382,6 +5492,11 @@ static void fts5DoSecureDelete(
 
     if( bDetailNone ){
       int iEnd = pSeg->iLeafOffset - (pSeg->bDel ? 1 + pSeg->nPos : 0);
+      if( iEnd>iPgIdx ){
+        FTS5_CORRUPT_IDX(p);
+        sqlite3_free(aIdx);
+        return;
+      }
       while( iSOP<iEnd ){
         if( aPg[iSOP]==0x00 ) iSOP++;
         if( aPg[iSOP]==0x00 ) iSOP++;
@@ -5397,12 +5512,26 @@ static void fts5DoSecureDelete(
       int nPos = 0;
       iSOP += fts5GetVarint32(&aPg[iSOP], nPos);
       while( iSOP<pSeg->iLeafOffset ){
+        /* nPos is the size of a position-list in bytes, times 2, plus the
+        ** delete flag.  The rowid of the next entry follows it, and must
+        ** come before the position-list of the entry being removed. */
+        if( nPos<0 || (nPos/2)>=pSeg->iLeafOffset-iSOP ){
+          FTS5_CORRUPT_IDX(p);
+          sqlite3_free(aIdx);
+          return;
+        }
         iStart = iSOP + (nPos/2);
         iSOP = iStart + fts5GetVarint(&aPg[iStart], &iDelta);
         iSOP += fts5GetVarint32(&aPg[iSOP], nPos);
       }
-      assert_nc( iSOP==pSeg->iLeafOffset );
-      iNextOff = iSOP + pSeg->nPos;
+      if( iSOP!=pSeg->iLeafOffset || pSeg->nPos<0 ){
+        FTS5_CORRUPT_IDX(p);
+        sqlite3_free(aIdx);
+        return;
+      }
+      /* The position list may extend past the end of this page, but take
+      ** care that iSOP + nPos cannot overflow. */
+      iNextOff = (pSeg->nPos>=iPgIdx-iSOP) ? iPgIdx : iSOP + pSeg->nPos;
     }
   }
 
@@ -5423,8 +5552,8 @@ static void fts5DoSecureDelete(
   if( pSeg->bDel==0 ){
     if( iNextOff!=iPgIdx ){
       /* Loop through the page-footer. If iNextOff (offset of the
-      ** entry following the one we are removing) is equal to the 
-      ** offset of a key on this page, then the entry is the last 
+      ** entry following the one we are removing) is equal to the
+      ** offset of a key on this page, then the entry is the last
       ** in its doclist. */
       int iKeyOff = 0;
       for(iIdx=0; iIdx<nIdx; /* no-op */){
@@ -5446,20 +5575,32 @@ static void fts5DoSecureDelete(
   }
 
   if( pSeg->bDel ){
+    /* This branch is taken if the position-list has the delete flag set. In
+    ** this case, instead of the entry being entirely removed, it is replaced
+    ** with an entry with the delete-flag set but no positions. 
+    */
     iOff += sqlite3Fts5PutVarint(&aPg[iOff], iDelta);
     aPg[iOff++] = bDetailNone ? 0x00 : 0x01;
   }else if( bLastInDoclist==0 ){
+    /* This position list is not the final one in its doclist. So it will 
+    ** simply be removed.  */
     if( iNextOff!=iPgIdx ){
       u64 iNextDelta = 0;
       iNextOff += fts5GetVarint(&aPg[iNextOff], &iNextDelta);
+      if( iNextOff>iPgIdx ){
+        FTS5_CORRUPT_IDX(p);
+        sqlite3_free(aIdx);
+        return;
+      }
       iOff += sqlite3Fts5PutVarint(&aPg[iOff], iDelta + iNextDelta);
     }
-  }else if( 
-      pSeg->iLeafPgno==pSeg->iTermLeafPgno 
-   && iStart==pSeg->iTermLeafOffset 
+  }else if( pSeg->iLeafPgno==pSeg->iTermLeafPgno 
+         && iStart==pSeg->iTermLeafOffset
   ){
-    /* The entry being removed was the only position list in its
-    ** doclist. Therefore the term needs to be removed as well. */
+    /* This happens when this is the last entry in the doclist, and also
+    ** the first - since the position list is on the same page as the term and
+    ** immediately follows it. The term will be removed entirely. */
+
     int iKey = 0;
     int iKeyOff = 0;
 
@@ -5471,7 +5612,20 @@ static void fts5DoSecureDelete(
       if( (iKeyOff+iVal)>(u32)iStart ) break;
       iKeyOff += iVal;
     }
-    assert_nc( iKey>=1 );
+    if( iKey<1 || iKeyOff<4 || iKeyOff>=iStart ){
+      /* There must be a term before the doclist.  Terms start after the
+      ** 4-byte page header. */
+      FTS5_CORRUPT_IDX(p);
+      sqlite3_free(aIdx);
+      return;
+    }
+
+    /* If the term being removed has a doclist-index, it is the last term
+    ** on the page. Clear the doclist-index flag in the %_idx entry so
+    ** that the doclist-index is not used for the new last term. */
+    if( pSeg->pDlidx ){
+      fts5SecureClearDlidxFlag(p, iSegid, pSeg->iTermLeafPgno);
+    }
 
     /* Set iDelKeyOff to the value of the footer entry to remove from 
     ** the page. */
@@ -5486,6 +5640,7 @@ static void fts5DoSecureDelete(
       u64 nSuffix = 0;
       u64 nPrefix2 = 0;
       u64 nSuffix2 = 0;
+      i64 nNeed;
 
       iDelKeyOff = iNextOff;
       iNextOff += fts5GetVarint(&aPg[iNextOff], &nPrefix2);
@@ -5499,16 +5654,49 @@ static void fts5DoSecureDelete(
       nPrefix = MIN(nPrefix, nPrefix2);
       nSuffix = (nPrefix2 + nSuffix2) - nPrefix;
 
-      if( (iKeyOff+nSuffix)>(u64)iPgIdx || (iNextOff+nSuffix2)>(u64)iPgIdx ){
+      /* Compare by subtraction, not addition, since the varints above can
+      ** be any 64-bit value and a sum could wrap around.  After the first
+      ** three tests nPrefix2 and nSuffix2 are small, so the sum in
+      ** nSuffix cannot have wrapped and the last test is safe. */
+      if( iNextOff>iPgIdx
+       || nSuffix2>(u64)(iPgIdx-iNextOff)
+       || nPrefix2>(u64)pSeg->term.n
+       || (iKeyOff+nSuffix)>(u64)iPgIdx
+      ){
         FTS5_CORRUPT_IDX(p);
       }else{
+        u8 aTmp[10];
+        if( iKey==1 && pSeg->iLeafPgno!=1 
+         && nSuffix2>0
+        ){
+          /* The term being removed is the first on the page, so the %_idx
+          ** key for the page is a prefix of it. Replace the key with a
+          ** prefix of the new first term that is one byte longer than
+          ** the prefix it shares with the removed term. */
+          int nNew = (int)nPrefix2 + 1;
+          u8 *aNew = (u8*)sqlite3Fts5MallocZero(&p->rc, nNew);
+          if( aNew ){
+            memcpy(aNew, pSeg->term.p, nNew-1);
+            aNew[nNew-1] = aPg[iNextOff];
+            fts5SecureUpdateIdxEntry(p, iSegid, pSeg->iLeafPgno, aNew, nNew);
+            sqlite3_free(aNew);
+          }
+        }
+        /* Make sure the replacement for the removed term fits in the space
+        ** between iOff and the start of the next term's suffix. */
+        nNeed = sqlite3Fts5PutVarint(aTmp, nSuffix)
+              + (iKey!=1 ? sqlite3Fts5PutVarint(aTmp, nPrefix) : 0)
+              + (nPrefix2>nPrefix ? (nPrefix2-nPrefix) : 0);
+        if( (i64)iOff + nNeed > iNextOff ){
+          FTS5_CORRUPT_IDX(p);
+          sqlite3_free(aIdx);
+          return;
+        }
         if( iKey!=1 ){
           iOff += sqlite3Fts5PutVarint(&aPg[iOff], nPrefix);
         }
         iOff += sqlite3Fts5PutVarint(&aPg[iOff], nSuffix);
-        if( nPrefix2>(u64)pSeg->term.n ){
-          FTS5_CORRUPT_IDX(p);
-        }else if( nPrefix2>nPrefix ){
+        if( nPrefix2>nPrefix ){
           memcpy(&aPg[iOff], &pSeg->term.p[nPrefix], nPrefix2-nPrefix);
           iOff += (nPrefix2-nPrefix);
         }
@@ -5518,6 +5706,10 @@ static void fts5DoSecureDelete(
       }
     }
   }else if( iStart==4 ){
+    /* This branch is taken when the entry being removed is the final one
+    ** in its doclist, and also the first thing on its leaf page. So it
+    ** is possible that a term on the previous leaf page needs to be 
+    ** removed as well. */
     int iPgno;
 
     assert_nc( pSeg->iLeafPgno>pSeg->iTermLeafPgno );
@@ -5539,6 +5731,13 @@ static void fts5DoSecureDelete(
         int iTermIdx = 0;
         i64 iTermOff = 0;
 
+        /* The page holds a term, so it has a footer. */
+        if( nTermIdx<=0 ){
+          FTS5_CORRUPT_IDX(p);
+          fts5DataRelease(pTerm);
+          sqlite3_free(aIdx);
+          return;
+        }
         while( 1 ){
           u32 iVal = 0;
           int nByte = fts5GetVarint32(&aTermIdx[iTermIdx], iVal);
@@ -5548,12 +5747,18 @@ static void fts5DoSecureDelete(
         }
         nTermIdx = iTermIdx;
 
-        if( iTermOff>pTerm->szLeaf ){
+        if( iTermOff>pTerm->szLeaf || iTermOff<4 ){
           FTS5_CORRUPT_IDX(p);
         }else{
           memmove(&pTerm->p[iTermOff], &pTerm->p[pTerm->szLeaf], nTermIdx);
           fts5PutU16(&pTerm->p[2], iTermOff);
           fts5DataWrite(p, iId, pTerm->p, iTermOff+nTermIdx);
+          if( pSeg->pDlidx ){
+            /* The term just removed owned a doclist-index. Clear the
+            ** doclist-index flag so that it is not used for whatever
+            ** term is now the last on page iTermLeafPgno.  */
+            fts5SecureClearDlidxFlag(p, iSegid, pSeg->iTermLeafPgno);
+          }
           if( nTermIdx==0 ){
             fts5SecureDeleteIdxEntry(p, iSegid, pSeg->iTermLeafPgno);
           }
@@ -5579,6 +5784,12 @@ static void fts5DoSecureDelete(
     int iPrevKeyOut = 0;
     i64 iKeyIn = 0;
 
+    if( nShift<0 ){
+      /* Removing an entry cannot make the page larger. */
+      FTS5_CORRUPT_IDX(p);
+      sqlite3_free(aIdx);
+      return;
+    }
     if( nMove>0 ){
       memmove(&aPg[iOff], &aPg[iNextOff], nMove);
     }
@@ -5595,7 +5806,12 @@ static void fts5DoSecureDelete(
         break;
       }
       if( iKeyIn!=iDelKeyOff ){
-        int iKeyOut = (iKeyIn - (iKeyIn>iOff ? nShift : 0));
+        int iKeyOut = (int)(iKeyIn - (iKeyIn>iOff ? nShift : 0));
+        if( iKeyOut<iPrevKeyOut ){
+          /* Footer entries must be in ascending order. */
+          FTS5_CORRUPT_IDX(p);
+          break;
+        }
         nNewPg += sqlite3Fts5PutVarint(&aPg[nNewPg], iKeyOut - iPrevKeyOut);
         iPrevKeyOut = iKeyOut;
       }
@@ -5758,12 +5974,19 @@ static void fts5FlushOneHash(Fts5Index *p){
                     continue;
                   }
                 }
-              }else if( (pDoclist[iOff] & 0x01) 
-                && !fts5FlushSecureDelete(p, pStruct, zTerm, nTerm, iRowid)
-              ){
-                if( p->rc!=SQLITE_OK || pDoclist[iOff]==0x01 ){
-                  iOff++;
-                  continue;
+              }else{
+                /* The delete flag is the low bit of the size varint, which
+                ** is not in the first byte if the size field is multi-byte. */
+                int nDummy = 0;
+                int bDel = 0;
+                fts5GetPoslistSize(&pDoclist[iOff], &nDummy, &bDel);
+                if( bDel
+                 && !fts5FlushSecureDelete(p, pStruct, zTerm, nTerm, iRowid)
+                ){
+                  if( p->rc!=SQLITE_OK || pDoclist[iOff]==0x01 ){
+                    iOff++;
+                    continue;
+                  }
                 }
               }
             }
@@ -6248,7 +6471,7 @@ static void fts5MergePrefixLists(
   PrefixMerger aMerger[FTS5_MERGE_NLIST];
   PrefixMerger *pHead = 0;
   int i;
-  int nOut = 0;
+  i64 nOut = 0;
   Fts5Buffer out = {0, 0, 0};
   Fts5Buffer tmp = {0, 0, 0};
   i64 iLastRowid = 0;
@@ -6344,7 +6567,7 @@ static void fts5MergePrefixLists(
       /* WRITEPOSLISTSIZE */
       assert_nc( tmp.n+nTail<=nTmp );
       assert( tmp.n+nTail<=nTmp+nMerge*10 );
-      if( tmp.n+nTail>nTmp-FTS5_DATA_ZERO_PADDING ){
+      if( nTail<0 || tmp.n+nTail>nTmp-FTS5_DATA_ZERO_PADDING ){
         if( p->rc==SQLITE_OK ) FTS5_CORRUPT_IDX(p);
         break;
       }
@@ -6782,7 +7005,7 @@ static void fts5SetupPrefixIter(
   s.nBuf = 32;
   if( iIdx==0 
    && p->pConfig->eDetail==FTS5_DETAIL_FULL 
-   && p->pConfig->bPrefixInsttoken 
+   && (p->pConfig->bInsttoken || p->pConfig->bInsttokenQuery)
   ){
     s.pTokendata = &s2;
     s2.pT = (Fts5TokenDataIter*)fts5IdxMalloc(p, SZ_FTS5TOKENDATAITER(1));
@@ -6889,8 +7112,17 @@ int sqlite3Fts5IndexBeginWrite(Fts5Index *p, int bDelete, i64 iRowid){
 */
 int sqlite3Fts5IndexSync(Fts5Index *p){
   assert( p->rc==SQLITE_OK );
+  /* Flushing may run internal SQL statements (e.g. secure-delete updates of
+  ** the %_idx table). If such a statement opens a statement journal it
+  ** invokes the xSavepoint() method of this same table, which lands back
+  ** here before the outer flush has cleared the hash table. Without this
+  ** guard that recurses until the stack overflows. The outer flush is still
+  ** running and will write everything out, so the nested call is a no-op. */
+  if( p->bInSync ) return SQLITE_OK;
+  p->bInSync = 1;
   fts5IndexFlush(p);
   fts5IndexCloseReader(p);
+  p->bInSync = 0;
   return fts5IndexReturn(p);
 }
 
@@ -6991,6 +7223,8 @@ int sqlite3Fts5IndexClose(Fts5Index *p){
     sqlite3_finalize(p->pIdxNextSelect);
     sqlite3_finalize(p->pDataVersion);
     sqlite3_finalize(p->pDeleteFromIdx);
+    sqlite3_finalize(p->pIdxKeyUpdate);
+    sqlite3_finalize(p->pIdxClearDlidx);
     sqlite3Fts5HashFree(p->pHash);
     sqlite3_free(p->zDataTbl);
     sqlite3_free(p);
@@ -7214,10 +7448,12 @@ static void fts5IterSetOutputsTokendata(Fts5Iter *pIter){
         pT->aPoslistToIter = (int*)&pT->aPoslistReader[pT->nIter];
       }
 
-      /* Populate an iterator for each poslist that will be merged */
+      /* Populate an iterator for each poslist that will be merged. An
+      ** iterator at EOF may still hold rowid iRowid, but its poslist is
+      ** no longer valid, so skip it. */
       for(ii=0; ii<pT->nIter; ii++){
         Fts5Iter *p = pT->apIter[ii];
-        if( iRowid==p->base.iRowid ){
+        if( p->base.bEof==0 && iRowid==p->base.iRowid ){
           pT->aPoslistToIter[nReader] = ii;
           sqlite3Fts5PoslistReaderInit(
               p->base.pData, p->base.nData, &pT->aPoslistReader[nReader++]
@@ -7227,6 +7463,7 @@ static void fts5IterSetOutputsTokendata(Fts5Iter *pIter){
       }
 
       /* Ensure the output buffer is large enough */
+      assert( nReader==nHit );
       if( fts5BufferGrow(&pIter->pIndex->rc, &pIter->poslist, nByte+nHit*10) ){
         return;
       }
@@ -7888,6 +8125,36 @@ int sqlite3Fts5IndexSetCookie(Fts5Index *p, int iNew){
   if( rc==SQLITE_OK ){
     sqlite3_blob_write(pBlob, aCookie, 4, 0);
     rc = sqlite3_blob_close(pBlob);
+  }
+
+  return rc;
+}
+
+/*
+** Attempt to read the 32-bit cookie value from the first 4 bytes of the
+** structure record into output variable (*piCookie). If the structure
+** record does not exist, it is not an error and (*piCookie) is left
+** unmodified.
+**
+** If an error occurs, return an SQLite error code. Otherwise, SQLITE_OK.
+*/
+int sqlite3Fts5IndexReadCookie(Fts5Index *p, int *piCookie){
+  Fts5Config *pConfig = p->pConfig;    /* Configuration object */
+  int rc = SQLITE_OK;                  /* Return code */
+  sqlite3_blob *pBlob = 0;             /* Blob handle */
+
+  rc = sqlite3_blob_open(pConfig->db, pConfig->zDb, p->zDataTbl, 
+      "block", FTS5_STRUCTURE_ROWID, 0, &pBlob
+  );
+  if( rc==SQLITE_ERROR ){
+    rc = SQLITE_OK;
+  }else if( rc==SQLITE_OK ){
+    u8 aCookie[4];
+    if( sqlite3_blob_bytes(pBlob)>=(int)sizeof(aCookie) ){
+      rc = sqlite3_blob_read(pBlob, aCookie, sizeof(aCookie), 0);
+      if( rc==SQLITE_OK ) *piCookie = sqlite3Fts5Get32(aCookie);
+    }
+    sqlite3_blob_close(pBlob);
   }
 
   return rc;
@@ -8591,6 +8858,10 @@ static void fts5IndexIntegrityCheckSegment(
     /* If the leaf in question has already been trimmed from the segment, 
     ** ignore this b-tree entry. Otherwise, load it into memory. */
     if( iIdxLeaf<pSeg->pgnoFirst ) continue;
+    if( iIdxLeaf>pSeg->pgnoLast ){
+      FTS5_CORRUPT_ROWID(p, FTS5_SEGMENT_ROWID(pSeg->iSegid, iIdxLeaf));
+      break;
+    }
     iRow = FTS5_SEGMENT_ROWID(pSeg->iSegid, iIdxLeaf);
     pLeaf = fts5LeafRead(p, iRow);
     if( pLeaf==0 ) break;

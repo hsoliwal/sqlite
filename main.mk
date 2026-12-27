@@ -290,6 +290,14 @@ SHELL_OPT ?=
 #
 TCL_CONFIG_SH ?=
 #
+# The command used to run test/testrunner.tcl.  TCL_CONFIG_SH is passed
+# on so that the builds which testrunner.tcl configures link against the
+# same Tcl library as this build, rather than the one which belongs to
+# $(TCLSH_CMD).
+#
+T.testrunner = TCL_CONFIG_SH="$(TCL_CONFIG_SH)" \
+  $(TCLSH_CMD) $(TOP)/test/testrunner.tcl
+#
 # $(HAVE_WASI_SDK) =
 #
 # Set to 1 when building with the WASI SDK. This disables certain
@@ -816,6 +824,7 @@ TESTSRC += \
   $(TOP)/ext/misc/totype.c \
   $(TOP)/ext/misc/tryeval.c \
   $(TOP)/ext/misc/unionvtab.c \
+  $(TOP)/ext/misc/vtablog.c \
   $(TOP)/ext/misc/wholenumber.c \
   $(TOP)/ext/misc/zipfile.c \
   $(TOP)/ext/rtree/test_rtreedoc.c
@@ -983,7 +992,8 @@ FUZZCHECK_OPT += \
   -DSQLITE_PRINTF_PRECISION_LIMIT=1000 \
   -DSQLITE_PRIVATE="" \
   -DSQLITE_STRICT_SUBTYPE=1 \
-  -DSQLITE_STATIC_RANDOMJSON
+  -DSQLITE_STATIC_RANDOMJSON \
+  -DVTABLOG_MAX_ROWS=25
 
 FUZZCHECK_SRC = sqlite3.c \
    $(TOP)/test/fuzzcheck.c \
@@ -1004,7 +1014,9 @@ FUZZCHECK_SRC = sqlite3.c \
    $(TOP)/ext/misc/shathree.c \
    $(TOP)/ext/misc/sha1.c \
    $(TOP)/ext/misc/stmtrand.c \
-   $(TOP)/ext/misc/strdup.c
+   $(TOP)/ext/misc/strdup.c \
+   $(TOP)/ext/misc/tryeval.c \
+   $(TOP)/ext/misc/vtablog.c
 
 FUZZCHECK_DEP = sqlite3.h
 DBFUZZ_OPT =
@@ -1901,28 +1913,28 @@ testrunner:	testfixture$(T.exe)
 # one.
 #
 devtest:	srctree-check sourcetest
-	$(TCLSH_CMD) $(TOP)/test/testrunner.tcl mdevtest $(TSTRNNR_OPTS)
+	$(T.testrunner) mdevtest $(TSTRNNR_OPTS)
 
 mdevtest: srctree-check has_tclsh85
-	$(TCLSH_CMD) $(TOP)/test/testrunner.tcl mdevtest $(TSTRNNR_OPTS)
+	$(T.testrunner) mdevtest $(TSTRNNR_OPTS)
 
 sdevtest: has_tclsh85
-	$(TCLSH_CMD) $(TOP)/test/testrunner.tcl sdevtest $(TSTRNNR_OPTS)
+	$(T.testrunner) sdevtest $(TSTRNNR_OPTS)
 
 retest: has_tclsh85
-	$(TCLSH_CMD) $(TOP)/test/testrunner.tcl retest
+	$(T.testrunner) retest
 
 errors:
-	$(TCLSH_CMD) $(TOP)/test/testrunner.tcl errors
+	$(T.testrunner) errors
 
 status:
-	$(TCLSH_CMD) $(TOP)/test/testrunner.tcl status -d 2
+	$(T.testrunner) status -d 2
 
 # Like releasetest, except it omits srctree-check and verify-source so
 # that it can be used on a modified source tree.
 #
 xdevtest: has_tclsh85
-	$(TCLSH_CMD) $(TOP)/test/testrunner.tcl release $(TSTRNNR_OPTS)
+	$(T.testrunner) release $(TSTRNNR_OPTS)
 
 #
 # Validate that various generated files in the source tree
@@ -1943,7 +1955,7 @@ tuning-verify:	$(TOP)/tool/tuningverify.tcl
 # Testing for a release
 #
 releasetest: srctree-check has_tclsh85 verify-source
-	$(TCLSH_CMD) $(TOP)/test/testrunner.tcl release $(TSTRNNR_OPTS)
+	$(T.testrunner) release $(TSTRNNR_OPTS)
 
 #
 # Legacy testing targets, no longer used by the developers and
@@ -1972,7 +1984,7 @@ smoketest:	$(TESTPROGS) fuzzcheck$(T.exe)
 	./testfixture$(T.exe) $(TOP)/test/main.test $(TESTOPTS)
 
 shelltest:
-	$(TCLSH_CMD) $(TOP)/test/testrunner.tcl release shell
+	$(T.testrunner) release shell
 
 # Test performance of floating-point conversions.
 #
@@ -2026,11 +2038,6 @@ sqlite3_expert$(T.exe): $(TOP)/ext/expert/sqlite3expert.h $(TOP)/ext/expert/sqli
 	$(T.link) $(TOP)/ext/expert/sqlite3expert.c \
 		$(TOP)/ext/expert/expert.c sqlite3.c -o sqlite3_expert $(LDFLAGS.libsqlite3)
 xbin: sqlite3_expert$(T.exe)
-
-dbdump$(T.exe): $(TOP)/ext/misc/dbdump.c sqlite3.o
-	$(T.link) -DDBDUMP_STANDALONE -o $@ \
-		$(TOP)/ext/misc/dbdump.c sqlite3.o $(LDFLAGS.libsqlite3)
-xbin: dbdump$(T.exe)
 
 dbtotxt$(T.exe): $(TOP)/tool/dbtotxt.c
 	$(T.link)-o $@ $(TOP)/tool/dbtotxt.c $(LDFLAGS.configure)
@@ -2277,6 +2284,7 @@ RSYNC_SRC = \
 
 RSYNC_OPT = \
   -DSQLITE_ENABLE_DBPAGE_VTAB \
+  -DSQLITE_ENABLE_SNAPSHOT \
   -USQLITE_THREADSAFE \
   -DSQLITE_THREADSAFE=0 \
   -DSQLITE_OMIT_LOAD_EXTENSION \
@@ -2421,6 +2429,7 @@ SHELL_DEP = \
     $(TOP)/ext/misc/shathree.c \
     $(TOP)/ext/misc/sqlar.c \
     $(TOP)/ext/misc/strdup.c \
+    $(TOP)/ext/misc/tryeval.c \
     $(TOP)/ext/misc/uint.c \
     $(TOP)/ext/misc/vfstrace.c \
     $(TOP)/ext/misc/windirent.h \
@@ -2565,7 +2574,7 @@ tidy:
 	rm -f scrub$(T.exe) showshm$(T.exe) sqlite3_checker$(T.exe) loadfts$(T.exe)
 	rm -f index_usage$(T.exe) kvtest$(T.exe) startup$(T.exe) threadtest3$(T.exe)
 	rm -f sessionfuzz$(T.exe) changesetfuzz$(T.exe)
-	rm -f dbdump$(T.exe) dbtotxt$(T.exe) atrc$(T.exe)
+	rm -f dbtotxt$(T.exe) atrc$(T.exe)
 	rm -f threadtest5$(T.exe)
 	rm -f src-verify$(B.exe)
 	rm -f tclsqlite3.c has_tclsh* $(T.tcl.env.sh)

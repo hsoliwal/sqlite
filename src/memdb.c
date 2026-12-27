@@ -513,9 +513,14 @@ static int memdbFetch(
   int iAmt,
   void **pp
 ){
+  /* As in unixFetch(), require at least 256 bytes of content following the
+  ** returned page, since SQLite may slightly overread a corrupt page. */
+  const int nEofBuffer = 256;
   MemStore *p = ((MemFile*)pFile)->pStore;
   memdbEnter(p);
-  if( iOfst+iAmt>p->sz || (p->mFlags & SQLITE_DESERIALIZE_RESIZEABLE)!=0 ){
+  if( iOfst+iAmt+nEofBuffer>p->sz
+   || (p->mFlags & SQLITE_DESERIALIZE_RESIZEABLE)!=0
+  ){
     *pp = 0;
   }else{
     p->nMmap++;
@@ -863,6 +868,7 @@ int sqlite3_deserialize(
   }
   if( szDb<0 ) return SQLITE_MISUSE_BKPT;
   if( szBuf<0 ) return SQLITE_MISUSE_BKPT;
+  if( szBuf<szDb ) return SQLITE_MISUSE_BKPT;
 #endif
 
   sqlite3_mutex_enter(db->mutex);

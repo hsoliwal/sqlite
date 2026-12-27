@@ -2255,7 +2255,7 @@ static void fts3NodeFree(SegmentNode *pTree){
 */
 static int fts3SegWriterAdd(
   Fts3Table *p,                   /* Virtual table handle */
-  SegmentWriter **ppWriter,       /* IN/OUT: SegmentWriter handle */ 
+  SegmentWriter **ppWriter,       /* IN/OUT: SegmentWriter handle */
   int isCopyTerm,                 /* True if buffer zTerm must be copied */
   const char *zTerm,              /* Pointer to buffer containing term */
   int nTerm,                      /* Size of term in bytes */
@@ -2298,13 +2298,13 @@ static int fts3SegWriterAdd(
   nPrefix = fts3PrefixCompress(pWriter->zTerm, pWriter->nTerm, zTerm, nTerm);
   nSuffix = nTerm-nPrefix;
 
-  /* If nSuffix is zero or less, then zTerm/nTerm must be a prefix of 
+  /* If nSuffix is zero or less, then zTerm/nTerm must be a prefix of
   ** pWriter->zTerm/pWriter->nTerm. i.e. must be equal to or less than when
   ** compared with BINARY collation. This indicates corruption.  */
   if( nSuffix<=0 ) return FTS_CORRUPT_VTAB;
 
-  /* Figure out how many bytes are required by this new entry */
-  nReq = sqlite3Fts3VarintLen(nPrefix) +    /* varint containing prefix size */
+  /* Figure out how many bytes are required by this new entry. */
+  nReq = (i64)sqlite3Fts3VarintLen(nPrefix) + /* varint for prefix size */
     sqlite3Fts3VarintLen(nSuffix) +         /* varint containing suffix size */
     nSuffix +                               /* Term suffix */
     sqlite3Fts3VarintLen(nDoclist) +        /* Size of doclist */
@@ -2340,12 +2340,14 @@ static int fts3SegWriterAdd(
 
     nPrefix = 0;
     nSuffix = nTerm;
-    nReq = 1 +                              /* varint containing prefix size */
+    nReq = (i64)1 +                         /* varint containing prefix size */
       sqlite3Fts3VarintLen(nTerm) +         /* varint containing suffix size */
       nTerm +                               /* Term suffix */
       sqlite3Fts3VarintLen(nDoclist) +      /* Size of doclist */
       nDoclist;                             /* Doclist data */
   }
+
+  if( nReq>0x7FFFFFFF ) return FTS_CORRUPT_VTAB;
 
   /* Increase the total number of bytes written to account for the new entry. */
   pWriter->nLeafData += nReq;
@@ -3104,7 +3106,14 @@ void sqlite3Fts3SegReaderFinish(
 ** by one or more space (0x20) characters. In the first case, set *piEndBlock 
 ** to the integer value and *pnByte to zero before returning. In the second, 
 ** set *piEndBlock to the first value and *pnByte to the second.
+**
+** The second value is the number of bytes of leaf data in the segment. A
+** negative value means the segment is still under construction. If the
+** magnitude of this value is greater than 2^48 (maximum size of an SQLite
+** database), then it must be corrupt. In this case return SMALLEST_INT64
+** instead.
 */
+#define FTS3_MAX_LEAFDATA (((u64)1)<<48)
 static void fts3ReadEndBlockField(
   sqlite3_stmt *pStmt, 
   int iCol, 
@@ -3126,13 +3135,14 @@ static void fts3ReadEndBlockField(
       i++;
       iMul = -1;
     }
-    for(/* no-op */; zText[i]>='0' && zText[i]<='9'; i++){
+    for(/* no-op */; (zText[i]>='0' && zText[i]<='9'); i++){
       iVal = iVal*10 + (zText[i] - '0');
+      if( iVal>FTS3_MAX_LEAFDATA ){
+        /* The record is corrupt. */
+        *pnByte = SMALLEST_INT64;
+        return;
+      }
     }
-
-    /* This if() clause is just to avoid an integer overflow. The record is 
-    ** corrupt in this case.  */
-    if( (i64)iVal==SMALLEST_INT64 ) iMul = 1;
     *pnByte = ((i64)iVal * (i64)iMul);
   }
 }
@@ -4309,6 +4319,13 @@ static int fts3IncrmergeLoad(
       iStart = sqlite3_column_int64(pSelect, 1);
       iLeafEnd = sqlite3_column_int64(pSelect, 2);
       fts3ReadEndBlockField(pSelect, 3, &iEnd, &pWriter->nLeafData);
+      if( pWriter->nLeafData==SMALLEST_INT64 ){
+        /* The value cannot be negated, here or by the caller. The record
+        ** is corrupt. */
+        pWriter->nLeafData = 0;
+        sqlite3_reset(pSelect);
+        return FTS_CORRUPT_VTAB;
+      }
       if( pWriter->nLeafData<0 ){
         pWriter->nLeafData = pWriter->nLeafData * -1;
       }
@@ -4359,7 +4376,14 @@ static int fts3IncrmergeLoad(
         return FTS_CORRUPT_VTAB;
       }
 
-      pWriter->nLeafEst = (int)(((iEnd - iStart)+1)/FTS_MAX_APPENDABLE_HEIGHT);
+      /* Block numbers are never negative and iEnd is never less than iStart.
+      ** Check this so that the arithmetic below cannot overflow. */
+      if( iStart<0 || iEnd<iStart || iEnd==LARGEST_INT64 ){
+        sqlite3_reset(pSelect);
+        return FTS_CORRUPT_VTAB;
+      }
+
+      pWriter->nLeafEst = ((iEnd - iStart)+1)/FTS_MAX_APPENDABLE_HEIGHT;
       pWriter->iStart = iStart;
       pWriter->iEnd = iEnd;
       pWriter->iAbsLevel = iAbsLevel;
@@ -4710,11 +4734,15 @@ static int fts3TruncateSegment(
   int rc = SQLITE_OK;             /* Return code */
   Blob root = {0,0,0};            /* New root page image */
   Blob block = {0,0,0};           /* Buffer used for any other block */
+  int iHeight = 0;
   sqlite3_int64 iBlock = 0;       /* Block id */
   sqlite3_int64 iNewStart = 0;    /* New value for iStartBlock */
   sqlite3_int64 iOldStart = 0;    /* Old value for iStartBlock */
   sqlite3_stmt *pFetch = 0;       /* Statement used to fetch segdir */
 
+  /* Locate the %_segdir entry for the segment being modified. This block
+  ** also trims terms from the start of the segment root node (found
+  ** in %_segdir.root) if required.  */
   rc = fts3SqlStmt(p, SQL_SELECT_SEGDIR, &pFetch, 0);
   if( rc==SQLITE_OK ){
     int rc2;                      /* sqlite3_reset() return code */
@@ -4725,11 +4753,13 @@ static int fts3TruncateSegment(
       int nRoot = sqlite3_column_bytes(pFetch, 4);
       iOldStart = sqlite3_column_int64(pFetch, 1);
       rc = fts3TruncateNode(aRoot, nRoot, &root, zTerm, nTerm, &iBlock);
+      if( rc==SQLITE_OK ) fts3GetVarint32(aRoot, &iHeight);
     }
     rc2 = sqlite3_reset(pFetch);
     if( rc==SQLITE_OK ) rc = rc2;
   }
 
+  /* Each iteration of this loop descends one level in the segment b-tree. */
   while( rc==SQLITE_OK && iBlock ){
     char *aBlock = 0;
     int nBlock = 0;
@@ -4740,7 +4770,14 @@ static int fts3TruncateSegment(
       rc = fts3TruncateNode(aBlock, nBlock, &block, zTerm, nTerm, &iBlock);
     }
     if( rc==SQLITE_OK ){
-      rc = fts3WriteSegment(p, iNewStart, block.a, block.n);
+      int iNew = 0;
+      fts3GetVarint32(aBlock, &iNew);
+      if( iNew!=iHeight-1 ){
+        rc = FTS_CORRUPT_VTAB;
+      }else{
+        rc = fts3WriteSegment(p, iNewStart, block.a, block.n);
+        iHeight = iNew;
+      }
     }
     sqlite3_free(aBlock);
   }
@@ -5713,6 +5750,14 @@ int sqlite3Fts3UpdateMethod(
   u32 *aSzDel = 0;                /* Sizes of deleted documents */
   int nChng = 0;                  /* Net change in number of documents */
   int bInsertDone = 0;
+
+  if( p->bLock ){
+    return SQLITE_ERROR;
+  }
+
+  /* Any open cursors on this table may now refer to rows that have been
+  ** deleted. See fts3CursorSeek(). */
+  p->nWrite++;
 
   /* At this point it must be known if the %_stat table exists or not.
   ** So bHasStat may not be 2.  */

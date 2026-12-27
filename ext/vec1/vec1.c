@@ -256,6 +256,31 @@ static u64 vec1HardwareTimer(void){
   return ret;
 }
 
+/*
+** Return true if vec1HardwareTimer() may be used on this host, or false
+** otherwise. On x86-64, the RDTSCP instruction is not part of the baseline
+** instruction set, so check the CPUID flag (leaf 0x80000001, EDX bit 27)
+** before using it. If this function returns false, vec1HardwareTimer()
+** must not be called.
+*/
+#if !defined(__STRICT_ANSI__) && defined(__GNUC__) && defined(__x86_64__)
+# include <cpuid.h>
+#endif
+static int vec1HasHardwareTimer(void){
+  int bRet = 0;
+#if !defined(__STRICT_ANSI__)
+# if defined(__aarch64__)
+  bRet = 1;
+# elif defined(__GNUC__) && defined(__x86_64__)
+  unsigned int eax, ebx, ecx, edx;
+  if( __get_cpuid(0x80000001, &eax, &ebx, &ecx, &edx) ){
+    bRet = (edx & (1 << 27)) ? 1 : 0;
+  }
+# endif
+#endif
+  return bRet;
+}
+
 
 /* 
 ** Figure out which threading model to use. Define VEC1_THREADS_WINDOWS
@@ -299,6 +324,7 @@ struct Vec1TabList {
   Vec1Tab *pFirst;
   int nThread;                    /* Number of threads to use for various ops */
   double nProbeArg;               /* Default "nprobe" for queries */
+  int bHwTimer;                   /* True if vec1HardwareTimer() is usable */
 };
 
 /*
@@ -1862,13 +1888,13 @@ static int vec1JobQueueFinishJobs(Vec1JobQueue *pQueue, int rcin){
   return rcin;
 }
 static void vec1JobQueueFree(Vec1JobQueue *pQueue){}
-static Vec1JobQueue *vec1JobQueueNew(int a){ return 0; }
 static int vec1JobQueueAddJob(
   Vec1JobQueue *pQueue,
   void (*xWork)(void *pCtx),
   int (*xFinish)(void *pCtx, int),
   void *pCtx
 ){
+  (void)pQueue;
   xWork(pCtx);
   return xFinish ? xFinish(pCtx, SQLITE_OK) : SQLITE_OK;
 }
@@ -1999,6 +2025,7 @@ struct Vec1TrainCtx {
   /* Calculated based on training parameters + size of first vector */
   int nCodeElem;                  /* Number of elements in codebook vectors */
 
+  int bHwTimer;                   /* True if vec1HardwareTimer() is usable */
   u64 aTime[VEC1_TRAINING_NTIMER];
 };
 
@@ -2200,7 +2227,11 @@ static int vec1KMeansInitOne(
   float *aOut,                    /* Array to populate with centroids */
   u32 *aHist                      /* Array to populate with histogram */
 ){
+#if VEC1_THREADS
   const int nJob = (pQueue ? pQueue->nWorker + 1 : 1);
+#else
+  const int nJob = 1;
+#endif
   const int nElem = pVec->nElem;
   const int nVByte = nElem * sizeof_f32;
 
@@ -2493,6 +2524,7 @@ static void vec1BestMatchTransposeN(
 
   for(vv=0; vv<VEC1_MULTIMATCH_NVEC; vv++){
     aDist[vv] = INFINITY;
+    aBest[vv] = 0;
   }
 
   /* All the AVX2 code below assumes VEC1_NTRANSPOSE_WIDTH==8 */
@@ -2587,6 +2619,7 @@ static void vec1BestMatchN(
 
   for(cc=0; cc<VEC1_MULTIMATCH_NVEC; cc++){
     aDist[cc] = INFINITY;
+    aBest[cc] = 0;
   }
 
   for(cc=0; cc<=(nCent-VEC1_MULTIMATCH_NCENT); cc+=VEC1_MULTIMATCH_NCENT){
@@ -2776,8 +2809,12 @@ static void vec1TrainLog(Vec1TrainCtx *p, const char *zFmt, ...){
   }
 }
 
-#define START_TRAINING_TIMER(p, i) { p->aTime[i] -= vec1HardwareTimer(); }
-#define END_TRAINING_TIMER(p, i) { p->aTime[i] += vec1HardwareTimer(); }
+#define START_TRAINING_TIMER(p, i) { \
+  (p)->aTime[i] -= ((p)->bHwTimer ? vec1HardwareTimer() : 0); \
+}
+#define END_TRAINING_TIMER(p, i) { \
+  (p)->aTime[i] += ((p)->bHwTimer ? vec1HardwareTimer() : 0); \
+}
 
 static int vec1Ann1KMeans(
   Vec1TrainCtx *p,                /* Training data + parameters */
@@ -3377,6 +3414,7 @@ static void vec1TrainStep(
     p->eDistance = VEC1_TRAINING_DEFAULT_DISTANCE;
     p->nBucket = VEC1_TRAINING_DEFAULT_NBUCKET;
     p->nThread = pList->nThread;
+    p->bHwTimer = pList->bHwTimer;
     p->nOpqRound = VEC1_TRAINING_DEFAULT_NOPQ_ROUND;
     p->bSvdVerify = VEC1_TRAINING_DEFAULT_SVD_VERIFY;
     p->bResidual = VEC1_TRAINING_DEFAULT_RESIDUAL;
@@ -3416,6 +3454,13 @@ static void vec1TrainStep(
     /* If no "wht" value was explicitly specified, enable the Walsh-Hadamard
     ** Transform for binary quantizers. Disable it for other quantizers.  */
     if( p->bWHT<0 ) p->bWHT = (p->eQuant==VEC1_QUANTIZE_BQ);
+
+    /* The WHT transform may not be combined with an OPQ rotation. */
+    if( p->bWHT && p->eQuant==VEC1_QUANTIZE_OPQ ){
+      vec1ResultErrorF(pCtx, "vec1: wht may not be used with opq quantizer");
+      p->rc = SQLITE_ERROR;
+      return;
+    }
 
     /* If no value was specified for "codesize", choose a default. This
     ** is 32 for PQ or OPQ, 0 for "none" quantizer, and (nElem+7)/8 for BQ. */
@@ -4216,6 +4261,11 @@ static int vec1SVDSelfTest(
   return SQLITE_OK;
 }
 
+/*
+** The number of vectors handled by each pass in vec1CovarianceWork().
+*/ 
+#define VEC1_COVAR_NVEC (VEC1_MULTIMATCH_NVEC * VEC1_COVAR_MULTIMATCH_MULT)
+
 typedef struct Vec1CovarianceJob Vec1CovarianceJob;
 struct Vec1CovarianceJob {
   double *aM;          /* output matrix - each job writes distinct rows */
@@ -4229,6 +4279,16 @@ struct Vec1CovarianceJob {
 #ifdef VEC1_USE_TRANSPOSITION
   float *aTrans;        /* Transposed version of this job's codebook */
 #endif
+
+  /* If the vector size is not a multiple of nCodeElem, then the final
+  ** sub-vector of each training vector is shorter than nCodeElem elements.
+  ** In this case the job for the final sub-space has aPad[] set to
+  ** point to a buffer of (VEC1_COVAR_NVEC * nCodeElem) floats, initially
+  ** all zero. Short sub-vectors are copied into this buffer and padded
+  ** with 0.0 values before being compared against the codebook, as
+  ** the best-match routines read nCodeElem values from each sub-vector.
+  ** For all other jobs aPad is NULL.  */
+  float *aPad;
 };
 
 /* 
@@ -4242,24 +4302,36 @@ static Vec1CovarianceJob *vec1CovarianceAlloc(
   int *pnJob                      /* OUT: number of jobs */
 ){
   int nByte = sizeof(Vec1CovarianceJob) * p->nCodesize;
+  int nPad = 0;                   /* Size of aPad[] buffer in floats */
   Vec1CovarianceJob *aJob;
 
 #ifdef VEC1_USE_TRANSPOSITION
   /* Add space for each job to create a transposed version of its codebook */
   nByte += sizeof_f32 * p->nCodeElem * VEC1_PQ_CODEBOOK_SZ * p->nCodesize;
 #endif
+
+  /* If the final sub-vector is short, add space for the padding buffer
+  ** used by the final job. See Vec1CovarianceJob.aPad.  */
+  if( p->nCodeElem * p->nCodesize > pVec->nElem ){
+    nPad = VEC1_COVAR_NVEC * p->nCodeElem;
+    nByte += sizeof_f32 * nPad;
+  }
   aJob = (Vec1CovarianceJob*)vec1MallocZero(nByte);
 
   assert( p->rc==SQLITE_OK );
   *pnJob = 0;
   if( aJob ){
     int ii;
+    float *pSpace = (float*)&aJob[p->nCodesize];
 #ifdef VEC1_USE_TRANSPOSITION
-    float *aTrans = (float*)&aJob[p->nCodesize];
     for(ii=0; ii<p->nCodesize; ii++){
-      aJob[ii].aTrans = &aTrans[ii * p->nCodeElem * VEC1_PQ_CODEBOOK_SZ];
+      aJob[ii].aTrans = &pSpace[ii * p->nCodeElem * VEC1_PQ_CODEBOOK_SZ];
     }
+    pSpace += p->nCodesize * p->nCodeElem * VEC1_PQ_CODEBOOK_SZ;
 #endif
+    if( nPad>0 ){
+      aJob[p->nCodesize-1].aPad = pSpace;
+    }
     for(ii=0; ii<p->nCodesize; ii++){
       Vec1CovarianceJob *pJob = &aJob[ii];
       pJob->aM = aM;
@@ -4306,11 +4378,6 @@ static void vec1AddToDoubleArrayNEON(double *aOut, float32x4_t fVec){
   vst1q_f64(&aOut[2], vaddq_f64(hi, hi1));
 }
 #endif
-
-/*
-** The number of vectors handled by each pass in vec1CovarianceWork().
-*/ 
-#define VEC1_COVAR_NVEC (VEC1_MULTIMATCH_NVEC * VEC1_COVAR_MULTIMATCH_MULT)
 
 /*
 ** For each vv in (0..VEC1_COVAR_NVEC-1), and each ii in
@@ -4442,6 +4509,12 @@ static void vec1CovarianceWork(void *pArg){
     for(vv=0; vv<VEC1_COVAR_NVEC; vv++){
       aVec[vv] = vec1TrainingVector(pJob->pVec, ii+vv);
       aSub[vv] = &aVec[vv][iSubOff];
+      if( pJob->aPad ){
+        /* Short final sub-vector. Copy it into the zero-padded buffer. */
+        float *aPad = &pJob->aPad[vv * pJob->nCodeElem];
+        memcpy(aPad, aSub[vv], nKK * sizeof_f32);
+        aSub[vv] = aPad;
+      }
     }
 
     for(iBatch=0; iBatch<VEC1_COVAR_MULTIMATCH_MULT; iBatch++){
@@ -4475,10 +4548,17 @@ static void vec1CovarianceWork(void *pArg){
   for(; ii<nVec; ii++){
     float *aVec = vec1TrainingVector(pJob->pVec, ii);
     const float *aSub = &aVec[iSubOff];
-    int iBest = vec1BestMatchSimple(
+    int iBest;
+    const float *aSubHat;
+    if( pJob->aPad ){
+      /* Short final sub-vector. Copy it into the zero-padded buffer. */
+      memcpy(pJob->aPad, aSub, nKK * sizeof_f32);
+      aSub = pJob->aPad;
+    }
+    iBest = vec1BestMatchSimple(
         aCode, VEC1_PQ_CODEBOOK_SZ, aSub, pJob->nCodeElem, &pJob->fTotalDist
     );
-    float *aSubHat = &aCode[iBest * pJob->nCodeElem];
+    aSubHat = &aCode[iBest * pJob->nCodeElem];
 
     for(kk=0; kk<nKK; kk++){
       float subhat_kk = aSubHat[kk];
@@ -4982,7 +5062,8 @@ static void vec1TrainFindResiduals(
 
 static void vec1TrainPrepareLog(Vec1TrainCtx *p){
   if( p->zLogFunction ){
-    char *zSql = sqlite3_mprintf("SELECT %s(?, ?)", p->zLogFunction);
+    /* Quote the name, so that it can only ever name a function */
+    char *zSql = sqlite3_mprintf("SELECT \"%w\"(?, ?)", p->zLogFunction);
     if( zSql==0 ){
       sqlite3_result_error_nomem(p->pCtx);
       p->rc = SQLITE_NOMEM;
@@ -5291,27 +5372,40 @@ static int vec1DecodeModel(
    || pMod->hdr.nBucket>VEC1_MAX_BUCKET 
    || pMod->hdr.nCodebook>pMod->hdr.nElem
    || ((pMod->hdr.flags & VEC1_MODEL_RESIDUAL) && pMod->hdr.nBucket==0)
+   || ((pMod->hdr.flags & VEC1_MODEL_ROTATE)
+    && (pMod->hdr.flags & VEC1_MODEL_WHT))
   ){
     *pzErr = sqlite3_mprintf("vec1: model is corrupt");
     return SQLITE_ERROR;
   }
 
   nCodebook = pMod->hdr.nCodebook;
-  if( nCodebook>0 ){
-    if( (pMod->hdr.flags & VEC1_MODEL_BITQUANT)==0 ){
-      pMod->nCodeElem = (pMod->hdr.nElem + nCodebook-1)/nCodebook;
-      pMod->aModel = (float*)pCsr;
-      pCsr += (nCodebook*pMod->nCodeElem*VEC1_PQ_CODEBOOK_SZ * sizeof_f32);
+  if( pMod->hdr.flags & VEC1_MODEL_BITQUANT ){
+    /* A binary quantizer uses either 1 bit for each element (nCodeElem==8)
+    ** or 1 bit for each pair of elements (nCodeElem==16) of the vector.
+    ** The code that encodes and compares vectors relies on nCodeElem being
+    ** one of these two values, so a model with any other nCodebook value,
+    ** including 0, is corrupt.  */
+    if( nCodebook>0 && ((pMod->hdr.nElem + 7)/8)==(u32)nCodebook ){
+      pMod->nCodeElem = 8;
+    }else if( nCodebook>0 && ((pMod->hdr.nElem + 15)/16)==(u32)nCodebook ){
+      pMod->nCodeElem = 16;
     }else{
-      if( ((pMod->hdr.nElem + 7)/8)==(u32)nCodebook ){
-        pMod->nCodeElem = 8;
-      }else if( ((pMod->hdr.nElem + 15)/16)==(u32)nCodebook ){
-        pMod->nCodeElem = 16;
-      }else{
-        *pzErr = sqlite3_mprintf("vec1: unrecognized bq codesize");
-        return SQLITE_ERROR;
-      }
+      *pzErr = sqlite3_mprintf("vec1: unrecognized bq codesize");
+      return SQLITE_ERROR;
     }
+  }else if( nCodebook>0 ){
+    pMod->nCodeElem = (pMod->hdr.nElem + nCodebook-1)/nCodebook;
+
+    /* Each codebook must cover at least one element of the vector. A
+    ** model produced by training always has nCodebook set to the minimum
+    ** number of nCodeElem sized sub-vectors required to cover the vector. */
+    if( (u32)(nCodebook-1)*pMod->nCodeElem>=pMod->hdr.nElem ){
+      *pzErr = sqlite3_mprintf("vec1: model is corrupt");
+      return SQLITE_ERROR;
+    }
+    pMod->aModel = (float*)pCsr;
+    pCsr += (nCodebook*pMod->nCodeElem*VEC1_PQ_CODEBOOK_SZ * sizeof_f32);
   }
   if( pMod->hdr.nBucket>0 ){
     pMod->aCentroid = (float*)pCsr;
@@ -5710,13 +5804,15 @@ struct Vec1Writer {
 # define VEC1_QINSTR_NCOUNTER 9
 
 
-# define VEC1_QINSTR_START(pTab, eCounter) {         \
-  (pTab)->aCycle[eCounter] -= vec1HardwareTimer();  \
+# define VEC1_QINSTR_START(pTab, eCounter) {                          \
+  (pTab)->aCycle[eCounter] -=                                        \
+      ((pTab)->bHwTimer ? vec1HardwareTimer() : 0);                  \
 }
 
-# define VEC1_QINSTR_STOP(pTab, eCounter) {          \
-  (pTab)->aCount[eCounter]++;                       \
-  (pTab)->aCycle[eCounter] += vec1HardwareTimer();  \
+# define VEC1_QINSTR_STOP(pTab, eCounter) {                           \
+  (pTab)->aCount[eCounter]++;                                        \
+  (pTab)->aCycle[eCounter] +=                                        \
+      ((pTab)->bHwTimer ? vec1HardwareTimer() : 0);                  \
 }
 
 #else
@@ -5746,6 +5842,7 @@ struct Vec1Tab {
   int nTmpVec;                    /* Size of aTmpVector in elements */
 
   void *pModBlob;                 /* Pointer to blob to free */
+  int bHwTimer;                   /* True if vec1HardwareTimer() is usable */
 #ifdef VEC1_INSTRUMENT_QUERIES
   u64 aCycle[VEC1_QINSTR_NCOUNTER];
   u64 aCount[VEC1_QINSTR_NCOUNTER];
@@ -6257,6 +6354,7 @@ static int vec1CreateConnect(
   pTab->zTrainTbl = vec1MPrintf(&rc, "%s_model", argv[2]);
   pTab->zIdxTbl = vec1MPrintf(&rc, "%s_idx", argv[2]);
   pTab->db = db;
+  pTab->bHwTimer = pTabList->bHwTimer;
   pTab->mod.hdr.eDistance = VEC1_DISTANCE_L2;
 
   pTab->nMeta = MAX(argc-4, 0);
@@ -6387,8 +6485,14 @@ static void vec1QueryFree(Vec1Query *pQuery){
   }
 }
 
+/*
+** Reset the cursor back to the state it was in immediately after 
+** vec1Open. This frees everything allocated by vec1FilterMethod() 
+** and query execution.
+*/
 static void vec1ResetCsr(Vec1Csr *pCsr){
   vec1QueryFree(pCsr->pQuery);
+  pCsr->pQuery = 0;
   sqlite3_finalize(pCsr->pStmt);
   pCsr->pStmt = 0;
   pCsr->bSeek = 0;
@@ -6455,7 +6559,7 @@ static int vec1EncodedVectorSize(const Vec1Model *pMod){
 static int vec1CheckIdxSize(Vec1Tab *p, const u8 *aBlob, i64 nBlob){
   int bRet = 1;
 
-  /* If the blob is smaller than 8 bytes, it must be corrupt */
+  /* If the blob is smaller than 12 bytes, it must be corrupt */
   if( nBlob>=VEC1_LIST_SZHDR ){
 
     /* Read the flags and number-of-entries fields */
@@ -6730,14 +6834,10 @@ static int vec1LoadModel(Vec1Tab *pTab){
       rc = SQLITE_NOMEM;
     }else{
       rc = sqlite3_blob_read(pBlob, pData, nByte, 0);
+      pTab->pModBlob = pData;
     }
     if( rc==SQLITE_OK ){
       rc = vec1DecodeModel(pData, nByte, &pTab->mod, &pTab->base.zErrMsg);
-    }
-    if( rc==SQLITE_OK ){
-      pTab->pModBlob = pData;
-    }else{
-      sqlite3_free(pData);
     }
     sqlite3_blob_close(pBlob);
   }
@@ -6746,6 +6846,9 @@ static int vec1LoadModel(Vec1Tab *pTab){
     rc = vec1ModelTransform(&pTab->mod, &pTab->mod.aModelT);
   }
 
+  if( rc!=SQLITE_OK ){
+    vec1UnloadModel(pTab);
+  }
   return rc;
 }
 
@@ -7225,7 +7328,7 @@ static int vec1ReadMeta(
     if( SQLITE_ROW==sqlite3_step(pStmt) ){
       int nByte = sqlite3_column_bytes(pStmt, 0);
       rc = vec1BufferGrow(pBuf, nByte + VEC1_META_PADDING);
-      if( rc==SQLITE_OK ){
+      if( rc==SQLITE_OK && nByte>0 ){
         const u8 *a = sqlite3_column_blob(pStmt, 0);
         memcpy(pBuf->a, a, nByte);
         memset(&pBuf->a[nByte], 0, VEC1_META_PADDING);
@@ -7558,12 +7661,21 @@ static int vec1FilterToIntOp(
       /* All text and blob values are greater than all 1-byte ints */
       iVal = iMax+10;
     }else if( pFilter->eType==SQLITE_FLOAT ){
-      iVal = (i64)pFilter->fVal;
-      if( (double)iVal!=pFilter->fVal ){
-        if( pFilter->vop==VEC1_OP_EQ || pFilter->vop==VEC1_OP_IS ){
-          iVal = iMin-10;
-        }else if( pFilter->vop==VEC1_OP_LT || pFilter->vop==VEC1_OP_GE ){
-          iVal = iVal+1;
+      if( pFilter->fVal<(double)iMin ){
+        iVal = iMin-10;
+      }else if( pFilter->fVal>(double)iMax ){
+        iVal = iMax+10;
+      }else{
+        iVal = (i64)pFilter->fVal;
+        if( (double)iVal!=pFilter->fVal ){
+          if( pFilter->vop==VEC1_OP_EQ || pFilter->vop==VEC1_OP_IS ){
+            iVal = iMin-10;
+          }else{
+            /* The cast above rounds towards zero. Adjust iVal so that it is
+            ** fVal rounded down for GT and LE, or rounded up for LT and GE. */
+            if( (double)iVal>pFilter->fVal ) iVal--;
+            if( pFilter->vop==VEC1_OP_LT || pFilter->vop==VEC1_OP_GE ) iVal++;
+          }
         }
       }
     }
@@ -8650,6 +8762,7 @@ static int vec1LoadConfig(Vec1Tab *pTab){
           break;
         }
       }
+      if( rc ) break;
     }
 
     vec1StmtReset(&rc, pStmt);
@@ -8678,6 +8791,10 @@ static int vec1LoadConfig(Vec1Tab *pTab){
     rc = SQLITE_ERROR;
   }
 
+  if( rc!=SQLITE_OK ){
+    /* So vec1LoadConfigIfRequired() knows config has not loaded */
+    pTab->cfg.nElem = 0;
+  }
   return rc;
 }
 
@@ -8749,7 +8866,7 @@ static int vec1ParseQueryParamCb(
         break;
   
       case 1: assert( sqlite3_stricmp("K", zOpt)==0 );
-        if( eType==SQLITE_INTEGER ){
+        if( eType==SQLITE_INTEGER && iVal!=VEC1_SMALLEST_INT64 ){
           pQuery->K = iVal;
         }else{
           pQuery->K = -1;
@@ -8910,20 +9027,6 @@ static void vec1ValueToFilter(
   }
 }
 
-/*
-** Return true if value pVal contains an integer - either an SQL integer,
-** text that looks like an integer, or a double that can be converted
-** to an integer without loss of data.
-*/
-static int vecIsIntegerValue(sqlite3_value *pVal){
-  if( sqlite3_value_numeric_type(pVal)==SQLITE_INTEGER ) return 1;
-  if( sqlite3_value_numeric_type(pVal)==SQLITE_FLOAT ){
-    double fVal = sqlite3_value_double(pVal);
-    if( fVal==(double)((i64)fVal) ) return 1;
-  }
-  return 0;
-}
-
 static int vec1SetupKANNQuery(
   Vec1Tab *pTab,
   const char *idxStr,             /* idxStr passed to xFilter */
@@ -9008,8 +9111,22 @@ static int vec1SetupKANNQuery(
   ** the first character of idxStr is 'P' - parameters. */
   if( rc==SQLITE_OK && idxStr[0]==VEC1_OP_PARAMS ){
     sqlite3_value *pVal = argv[iArg++];
-    if( vecIsIntegerValue(pVal) ){
+    int eNumType = sqlite3_value_numeric_type(pVal);
+    if( eNumType==SQLITE_INTEGER ){
+      /* An integer. Accept the value as is, except clamp negative values to
+      ** -1. This is in case the user sets K to VEC1_SMALLEST_INT64 (the
+      ** no-value-specified sentinel). */
       p->K = sqlite3_value_int64(pVal);
+      if( p->K<0 ) p->K = -1;
+    }else if( eNumType==SQLITE_FLOAT ){
+      /* A real value. If it looks like an integer in the allowable range,
+      ** use it. Otherwise, set K to -1 to provoke an error later on.  */
+      double val = sqlite3_value_double(pVal);
+      if( val>0.0 && val<=VEC1_MAX_K && val==(double)((i64)val) ){
+        p->K = sqlite3_value_int64(pVal);
+      }else{
+        p->K = -1;
+      }
     }else if( sqlite3_value_type(pVal)==SQLITE_TEXT ){
       assert( pTab->base.zErrMsg==0 );
       rc = vec1ParseJsonConfig(pTab->db, 
@@ -9086,6 +9203,13 @@ static int vec1SetupKANNQuery(
       );
       rc = SQLITE_ERROR;
     }
+  }
+
+  /* If the user has requested {K:0,streaming:1}, change K to 1. It makes
+  ** no difference to the user and eliminates a special case for the query
+  ** code.  */
+  if( rc==SQLITE_OK && p->bStreaming && p->K==0 ){
+    p->K = 1;
   }
 
   /* If an error occurred, free any dynamic allocations and zero the output
@@ -9184,7 +9308,7 @@ static int vec1QueryToSql(Vec1Csr *pCsr){
         zDistance, iNextVar,
         pTab->zDb, pTab->zName, 
         zWhere ? " WHERE " : "", zWhere,
-        pQuery->K
+        (pQuery->bStreaming ? (i64)-1 : pQuery->K)
     );
   }
   if( rc==SQLITE_OK ){
@@ -9275,10 +9399,14 @@ static int vec1FindByRowid(
   Vec1Buffer buf = {0, 0, 0};
   sqlite3_stmt *pSearch = 0;      /* For looping through index entries */
   sqlite3_blob *pBlob = 0;
+  const int nBld = (pTab->mod.hdr.nBucket ? pTab->mod.hdr.nBucket : 1);
 
   assert( (pTab->mod.hdr.flags & VEC1_MODEL_INDEX) );
 
   memset(pOut, 0, sizeof(*pOut));
+  if( iBucket<0 || iBucket>=nBld ){
+    return VEC1_CORRUPT;
+  }
 
   /* Check to see if the index entry for this vector is currently 
   ** in main memory. */
@@ -9317,7 +9445,7 @@ static int vec1FindByRowid(
     int nEntry = 0;
     u32 nTombstone = 0;
     u32 flags = 0;
-    int szRowid = 4;
+    i64 szRowid = 4;
     i64 iIdx = sqlite3_column_int64(pSearch, 0);
 
     rc = sqlite3_blob_open(
@@ -9326,10 +9454,16 @@ static int vec1FindByRowid(
     if( rc==SQLITE_OK ){
       u8 a[VEC1_LIST_SZHDR];
       rc = sqlite3_blob_read(pBlob, a, VEC1_LIST_SZHDR, 0);
-      flags = vec1GetU32(&a[0]);
-      nEntry = (int)vec1GetU32(&a[4]);
-      nTombstone = vec1GetU32(&a[8]);
-      if( flags & VEC1_LIST_64BIT ) szRowid = 8;
+      if( rc==SQLITE_OK ){
+        if( vec1CheckIdxSize(pTab, a, sqlite3_blob_bytes(pBlob)) ){
+          rc = VEC1_CORRUPT;
+        }else{
+          flags = vec1GetU32(&a[0]);
+          nEntry = (int)vec1GetU32(&a[4]);
+          nTombstone = vec1GetU32(&a[8]);
+          if( flags & VEC1_LIST_64BIT ) szRowid = 8;
+        }
+      }
     }
 
     /* Now scan through the array of rowids at the start of the %_idx entry
@@ -9494,48 +9628,54 @@ static void vec1DistanceStats(sqlite3_context *ctx, Vec1Csr *pCsr){
     if( rc==SQLITE_OK && aVec ){
       Vec1Tab *pTab = (Vec1Tab*)(pCsr->base.pVtab);
       int nElem = pTab->cfg.nElem;
-      Vec1Model *pMod = &pTab->mod;
-      int iBucket = 0;
-      double fCoarseError = 0.0;
-      double fReconError = 0.0;
-      double fNorm = 0.0;
-      const float *aTransform = 0;
-      char *zEnc = 0;
+
+      if( nVec!=nElem*sizeof_f32 ){
+        rc = VEC1_CORRUPT;
+      }else{
+        Vec1Model *pMod = &pTab->mod;
+        int iBucket = 0;
+        double fCoarseError = 0.0;
+        double fReconError = 0.0;
+        double fNorm = 0.0;
+        const float *aTransform = 0;
+        char *zEnc = 0;
   
-      if( pMod->hdr.nBucket>1 || pMod->hdr.nCodebook>0 ){
-        aTransform = vec1TransformInputVector(pMod, pTab->aTmpVec, aVec); 
-        fNorm = vec1VectorNorm2(aTransform, nElem);
-      }
-  
-      /* Find bucket and coarse error if applicable. */
-      if( pMod->hdr.nBucket>1 ){
-        iBucket = vec1BestMatchSimple(
-            pMod->aCentroid, pMod->hdr.nBucket, aVec, nElem, &fCoarseError
-        );
-        if( aTransform!=pTab->aTmpVec ){
-          memcpy(pTab->aTmpVec, aTransform, nElem*sizeof_f32);
-          aTransform = pTab->aTmpVec;
+        if( pMod->hdr.nBucket>1 || pMod->hdr.nCodebook>0 ){
+          aTransform = vec1TransformInputVector(pMod, pTab->aTmpVec, aVec); 
+          fNorm = vec1VectorNorm2(aTransform, nElem);
         }
-        if( pTab->mod.hdr.flags & VEC1_MODEL_RESIDUAL ){
-          vec1SubInPlace(pTab->aTmpVec, &pMod->aCentroid[iBucket*nElem], nElem);
+
+        /* Find bucket and coarse error if applicable. */
+        if( pMod->hdr.nBucket>1 ){
+          if( aTransform!=pTab->aTmpVec ){
+            memcpy(pTab->aTmpVec, aTransform, nElem*sizeof_f32);
+            aTransform = pTab->aTmpVec;
+          }
+          iBucket = vec1BestMatchSimple(pMod->aCentroid, 
+              pMod->hdr.nBucket, aTransform, nElem, &fCoarseError
+          );
+          if( pTab->mod.hdr.flags & VEC1_MODEL_RESIDUAL ){
+            const float *aCentroid = &pMod->aCentroid[iBucket*nElem];
+            vec1SubInPlace(pTab->aTmpVec, aCentroid, nElem);
+          }
         }
+
+        /* Find reconstruction error if applicable. */
+        if( pMod->hdr.nCodebook>0 ){
+          rc = vec1QuantizeReconstructionError2(
+              pMod, aTransform, &zEnc, &fReconError
+          );
+        }
+
+        pCsr->zDistance = vec1MPrintf(&rc, 
+            "{bucket:%d, coarse_error:%f, reconstruction_error:%f, code: %s}",
+            iBucket, 
+            fNorm==0.0 ? 0.0 : sqrt(fCoarseError/fNorm), 
+            fNorm==0.0 ? 0.0 : sqrt(fReconError/fNorm),
+            zEnc ? zEnc : "null"
+            );
+        sqlite3_free(zEnc);
       }
-  
-      /* Find reconstruction error if applicable. */
-      if( pMod->hdr.nCodebook>0 ){
-        rc = vec1QuantizeReconstructionError2(
-            pMod, aTransform, &zEnc, &fReconError
-        );
-      }
-  
-      pCsr->zDistance = vec1MPrintf(&rc, 
-          "{bucket:%d, coarse_error:%f, reconstruction_error:%f, code: %s}",
-          iBucket, 
-          fNorm==0.0 ? 0.0 : sqrt(fCoarseError/fNorm), 
-          fNorm==0.0 ? 0.0 : sqrt(fReconError/fNorm),
-          zEnc ? zEnc : "null"
-      );
-      sqlite3_free(zEnc);
     }
     sqlite3_free(pFree);
   }
@@ -9983,7 +10123,9 @@ static int vec1ListBuilderFlush(Vec1ListBuilder *p){
       vec1PutU32(&aBlob[4], nEntry);
       vec1PutU32(&aBlob[8], p->nTombstone);
       memcpy(&aBlob[VEC1_LIST_SZHDR], p->bufRowid.a, p->bufRowid.n);
-      memcpy(&aBlob[VEC1_LIST_SZHDR+p->bufRowid.n], p->bufData.a, p->bufData.n);
+      if( p->bufData.n>0 ){
+        memcpy(&aBlob[VEC1_LIST_SZHDR+p->bufRowid.n], p->bufData.a, p->bufData.n);
+      }
 
       if( p->iId>0 ){
         /* If there is an existing entry, remove it */
@@ -10292,8 +10434,10 @@ static int vec1ListBuilderAdd(
 
     /* Write the vector or PQ data */
     if( p->eBlocked==VEC1_BLOCKED_NONE ){
-      memcpy(&p->bufData.a[p->bufData.n], aPQ, p->nVectorSize);
-      p->bufData.n += p->nVectorSize;
+      if( p->nVectorSize>0 ){
+        memcpy(&p->bufData.a[p->bufData.n], aPQ, p->nVectorSize);
+        p->bufData.n += p->nVectorSize;
+      }
     }else{
       const int iEntry = (p->bufRowid.n / p->szRowid);
       const int iBlkOff = (iEntry / VEC1_PQ_BLOCKSIZE) * vs * VEC1_PQ_BLOCKSIZE;
@@ -10540,11 +10684,15 @@ static int vec1AppendMetaValue(
     case SQLITE_TEXT: {
       const char *z = (const char*)sqlite3_value_text(pVal);
       int n = sqlite3_value_bytes(pVal);
-      rc = vec1BufferGrow(pBuf, n+5);
-      if( rc==SQLITE_OK ){
-        pBuf->n += vec1PutVarint(&pBuf->a[pBuf->n], (n*2 + 5));
-        memcpy(&pBuf->a[pBuf->n], z, n);
-        pBuf->n += n;
+      if( z==0 ){
+        rc = SQLITE_NOMEM;
+      }else{
+        rc = vec1BufferGrow(pBuf, n+5);
+        if( rc==SQLITE_OK ){
+          pBuf->n += vec1PutVarint(&pBuf->a[pBuf->n], (n*2 + 5));
+          memcpy(&pBuf->a[pBuf->n], z, n);
+          pBuf->n += n;
+        }
       }
       break;
     }
@@ -11113,7 +11261,6 @@ static int vec1RebuildIndex(Vec1Tab *pTab, int nThread){
 
   if( rc!=SQLITE_OK || (pTab->mod.hdr.flags & VEC1_MODEL_INDEX)==0 ) return rc;
 
-
   /* Allocate a writer object. Create transposed centroids if required. */
   rc = vec1WriterAlloc(pTab, 1, &p);
   if( rc==SQLITE_OK ){
@@ -11368,12 +11515,15 @@ static int vec1FixVectorSize(Vec1Tab *pTab, int nVec){
 static int vec1FinishWriter(Vec1Tab *pTab, int bDiscard){
   int rc = SQLITE_OK;
   Vec1Writer *pWriter = pTab->pWriter;
+  i64 iLastRowid = sqlite3_last_insert_rowid(pTab->db);
   pTab->pWriter = 0;
   if( bDiscard ){
     vec1WriterFinish(pWriter, SQLITE_ERROR);
   }else{
     rc = vec1WriterFinish(pWriter, SQLITE_OK);
   }
+
+  sqlite3_set_last_insert_rowid(pTab->db, iLastRowid);
   return rc;
 }
 
@@ -11401,6 +11551,7 @@ static int vec1FilterMethod(
        || (idxNum==5 && argc>=1)
   );
   vec1ResetCsr(pCsr);
+  pTab->bHwTimer = pTab->pTabList->bHwTimer;
 
   if( pCsr->bLoadConfig==0 && (idxNum & 0x01) ){
     rc = vec1LoadConfig(pTab);
@@ -11439,7 +11590,15 @@ static int vec1FilterMethod(
     }
 
     if( rc==SQLITE_OK ){
-      if( (pTab->mod.hdr.flags & VEC1_MODEL_INDEX)==0 ){
+      if( (pTab->mod.hdr.flags & VEC1_MODEL_INDEX)==0 
+       || pTab->cfg.nElem==0 || pQuery->K==0
+      ){
+        /* If there is no index in %_idx, or if the table does not yet have
+        ** a vector size (and so must be completely empty), just do a regular
+        ** SQL scan of the %_base table. Do this for K=0 queries as well,
+        ** so that the ANN query code does not have to deal with the special
+        ** case.  */
+        assert( pQuery->K>0 || pQuery->bStreaming==0 );
         rc = vec1QueryToSql(pCsr);
         assert( pCsr->pQuery==0 );
         assert( pCsr->bSqlNNQuery );
@@ -11819,6 +11978,7 @@ static int vec1UpdateMethod(
   Vec1Tab *pTab = (Vec1Tab*)pVtab;
   const int iCmd = 2 + VEC1_COLUMN_CMD;
   int bDeleteRow = (argc==1);     /* Delete row at end of this function */
+  i64 iLastRowid = sqlite3_last_insert_rowid(pTab->db);
 
   /* Ensure the configuration has been loaded. */
   if( (rc = vec1LoadConfigIfRequired(pTab))!=SQLITE_OK ) return rc;
@@ -11835,6 +11995,7 @@ static int vec1UpdateMethod(
       if( sqlite3_value_type(pVal)==SQLITE_NULL ){
         pVal = argv[2+VEC1_COLUMN_VECTOR];
       }
+      *pRowid = iLastRowid;
       return vec1SpecialInsert(pTab, zCmd, pVal);
     }
 
@@ -11936,6 +12097,7 @@ static int vec1UpdateMethod(
     rc = vec1DeleteByRowid(pTab, sqlite3_value_int64(argv[0]));
   }
 
+  sqlite3_set_last_insert_rowid(pTab->db, iLastRowid);
   return rc;
 }
 
@@ -12842,13 +13004,19 @@ static int vec1catRowidMethod(
 **     SELECT vec1_config(PARAM)
 **     SELECT vec1_config(PARAM, VALUE)
 **
-** There are currently two parameters:
+** There are currently three parameters:
 **
 **     nthread:
 **       Default number of threads to use for training and rebuilding.
 **
 **     nprobe:
 **       Default nprobe value for queries that do not specify one.
+**
+**     hwtimer:
+**       Boolean. True to use the hardware timer to collect the profiling
+**       data reported by vec1cat.qprofile and vec1_train(). If the host
+**       does not support a hardware timer, attempts to set this to true
+**       are silently ignored and it remains false.
 **
 */
 static void vec1ConfigFunc(
@@ -12890,6 +13058,11 @@ static void vec1ConfigFunc(
       pList->nProbeArg = fNew;
     }
     sqlite3_result_double(pCtx, pList->nProbeArg);
+  }else if( 0==sqlite3_stricmp(zParam, "hwtimer") ){
+    if( nVal==2 ){
+      pList->bHwTimer = sqlite3_value_int(aVal[1]) ? vec1HasHardwareTimer() : 0;
+    }
+    sqlite3_result_int(pCtx, pList->bHwTimer);
   }else{
     vec1ResultErrorF(pCtx, "vec1: no such parameter: %s", zParam);
   }
@@ -13015,6 +13188,7 @@ static int initExtension(
     pList->nThread = 1;
     pList->db = db;
     pList->nProbeArg = VEC1_QUERY_DEFAULT_NPROBE;
+    pList->bHwTimer = vec1HasHardwareTimer();
 
     pList->nRef = 1;
     rc = sqlite3_create_module_v2(db, "vec1", &vec1Module, pList, vec1ListFree);

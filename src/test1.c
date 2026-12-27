@@ -7535,10 +7535,11 @@ static int SQLITE_TCLAPI test_limit(
     { "SQLITE_LIMIT_SCHEMA",              SQLITE_LIMIT_SCHEMA               },
     { "SQLITE_LIMIT_TRIGGER_STEPS",       SQLITE_LIMIT_TRIGGER_STEPS        },
     { "SQLITE_LIMIT_CTES",                SQLITE_LIMIT_CTES                 },
+    { "SQLITE_LIMIT_RECURSION",           SQLITE_LIMIT_RECURSION            },
     
     /* Out of range test cases */
     { "SQLITE_LIMIT_TOOSMALL",            -1,                               },
-    { "SQLITE_LIMIT_TOOBIG",              SQLITE_LIMIT_CTES+1               },
+    { "SQLITE_LIMIT_TOOBIG",              SQLITE_LIMIT_RECURSION+1          },
   };
   int i, id = 0;
   int val;
@@ -8172,7 +8173,9 @@ static int SQLITE_TCLAPI test_test_control(
     { "SQLITE_TESTCTRL_SORTER_MMAP",        SQLITE_TESTCTRL_SORTER_MMAP     }, 
     { "SQLITE_TESTCTRL_IMPOSTER",           SQLITE_TESTCTRL_IMPOSTER        },
     { "SQLITE_TESTCTRL_INTERNAL_FUNCTIONS", SQLITE_TESTCTRL_INTERNAL_FUNCTIONS},
-    { "SQLITE_TESTCTRL_FK_NO_ACTION",       SQLITE_TESTCTRL_FK_NO_ACTION},
+    { "SQLITE_TESTCTRL_FK_NO_ACTION",       SQLITE_TESTCTRL_FK_NO_ACTION    },
+    { "SQLITE_TESTCTRL_FP_DIGITS",          SQLITE_TESTCTRL_FP_DIGITS       },
+    { "SQLITE_TESTCTRL_MXHASH",             SQLITE_TESTCTRL_MXHASH          },
     { 0, 0 }
   };
   int iVerb;
@@ -8201,6 +8204,22 @@ static int SQLITE_TCLAPI test_test_control(
       sqlite3_test_control(SQLITE_TESTCTRL_INTERNAL_FUNCTIONS, db);
       break;
     }
+    case SQLITE_TESTCTRL_FP_DIGITS: {
+      sqlite3 *db = 0;
+      int nIn = 0;
+      int nOut = 0;
+      if( objc<3 || objc>4 ){
+        Tcl_WrongNumArgs(interp, 2, objv, "DB ?NDIGIT?");
+        return TCL_ERROR;
+      }
+      if( getDbPointer(interp, Tcl_GetString(objv[2]), &db) ) return TCL_ERROR;
+      if( objc==4 ){
+        if( Tcl_GetIntFromObj(interp, objv[3], &nIn) ) return TCL_ERROR;
+      }
+      sqlite3_test_control(SQLITE_TESTCTRL_FP_DIGITS, db, nIn, &nOut);
+      Tcl_SetObjResult(interp, Tcl_NewIntObj(nOut));
+      break;
+    }
     case SQLITE_TESTCTRL_LOCALTIME_FAULT: {
       int val;
       if( objc!=3 ){
@@ -8209,6 +8228,16 @@ static int SQLITE_TCLAPI test_test_control(
       }
       if( Tcl_GetIntFromObj(interp, objv[2], &val) ) return TCL_ERROR;
       sqlite3_test_control(iFlag, val, testLocaltime);
+      break;
+    }
+    case SQLITE_TESTCTRL_MXHASH: {
+      Tcl_WideInt val;
+      if( objc!=3 ){
+        Tcl_WrongNumArgs(interp, 2, objv, "0|1|2");
+        return TCL_ERROR;
+      }
+      if( Tcl_GetWideIntFromObj(interp, objv[2], &val) ) return TCL_ERROR;
+      sqlite3_test_control(iFlag, (unsigned int)(0xffffffff & val));
       break;
     }
 
@@ -8221,7 +8250,6 @@ static int SQLITE_TCLAPI test_test_control(
       }
       if( getDbPointer(interp, Tcl_GetString(objv[2]), &db) ) return TCL_ERROR;
       if( Tcl_GetBooleanFromObj(interp, objv[3], &val) ) return TCL_ERROR;
-
       sqlite3_test_control(SQLITE_TESTCTRL_FK_NO_ACTION, db, val);
       break;
     }
@@ -8683,6 +8711,9 @@ static int SQLITE_TCLAPI tclLoadStaticExtensionCmd(
   extern int sqlite3_tryeval_init(sqlite3*,char**,const sqlite3_api_routines*);
   extern int sqlite3_wholenumber_init(sqlite3*,char**,const sqlite3_api_routines*);
   extern int sqlite3_unionvtab_init(sqlite3*,char**,const sqlite3_api_routines*);
+#ifndef SQLITE_OMIT_VIRTUALTABLE
+  extern int sqlite3_vtablog_init(sqlite3*,char**,const sqlite3_api_routines*);
+#endif
 #ifdef SQLITE_HAVE_ZLIB
   extern int sqlite3_zipfile_init(sqlite3*,char**,const sqlite3_api_routines*);
 #endif
@@ -8717,6 +8748,9 @@ static int SQLITE_TCLAPI tclLoadStaticExtensionCmd(
     { "totype",                sqlite3_totype_init               },
     { "tryeval",               sqlite3_tryeval_init              },
     { "unionvtab",             sqlite3_unionvtab_init            },
+#ifndef SQLITE_OMIT_VIRTUALTABLE
+    { "vtablog",               sqlite3_vtablog_init              },
+#endif
     { "wholenumber",           sqlite3_wholenumber_init          },
 #ifdef SQLITE_HAVE_ZLIB
     { "zipfile",               sqlite3_zipfile_init              },
@@ -8933,7 +8967,6 @@ static int SQLITE_TCLAPI test_sqlite3_db_config(
     { "ATTACH_CREATE",      SQLITE_DBCONFIG_ENABLE_ATTACH_CREATE },
     { "ATTACH_WRITE",       SQLITE_DBCONFIG_ENABLE_ATTACH_WRITE },
     { "COMMENTS",           SQLITE_DBCONFIG_ENABLE_COMMENTS },
-    { "FP_DIGITS",          SQLITE_DBCONFIG_FP_DIGITS },
   };
   int i;
   int v = 0;

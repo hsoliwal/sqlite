@@ -64,6 +64,19 @@ int sqlite3WhereIsDistinct(WhereInfo *pWInfo){
 }
 
 /*
+** Return true if pWInfo is for a correlated subquery inside of a statement
+** that writes to the database.  Such a subquery runs once for each row
+** and can see rows that earlier runs caused to be written.  Structures
+** built on the first run, such as Bloom filters and automatic indexes,
+** might be out of date by the time a later run uses them.
+*/
+int sqlite3WhereMightRerunAfterWrite(const WhereInfo *pWInfo){
+  if( NEVER(pWInfo->pSelect==0) ) return 0;
+  if( (pWInfo->pSelect->selFlags & SF_Correlated)==0 ) return 0;
+  return DbMaskNonZero(sqlite3ParseToplevel(pWInfo->pParse)->writeMask);
+}
+
+/*
 ** Return the number of ORDER BY terms that are satisfied by the
 ** WHERE clause.  A return of 0 means that the output must be
 ** completely sorted.  A return equal to the number of ORDER BY
@@ -350,6 +363,23 @@ static SQLITE_NOINLINE const char *indexInAffinityOk(
 }
 
 /*
+** pX is the expression of a WHERE clause term for which the LHS is a
+** vector. Return the collation sequence used by the comparison that the
+** term applies to the leftmost column of the comparison (see
+** whereRangeVectorLen for handling of subsequent columns).
+*/
+static CollSeq *whereVectorTermCollSeq(Parse *pParse, Expr *pX){
+  Expr *pL, *pR;
+  assert( pX->pLeft && pX->pLeft->op==TK_VECTOR );
+  if( pX->op==TK_IN ) return sqlite3ExprCompareCollSeq(pParse, pX);
+  pL = sqlite3VectorFieldCollExpr(pX->pLeft, 0);
+  pR = sqlite3VectorFieldCollExpr(pX->pRight, 0);
+  assert( pX->op>=TK_GT && pX->op<=TK_GE );
+  if( ExprHasProperty(pX, EP_Commuted) ) SWAP(Expr*, pL, pR);
+  return sqlite3BinaryCompareCollSeq(pParse, pL, pR);
+}
+
+/*
 ** pTerm is a WO_EQUIV term "X=Y" that whereScanNext() might use to add
 ** Y to the equivalence class of X. Return true if any of the following
 ** are true:
@@ -366,9 +396,9 @@ static int whereScanEquivCollOk(
   const char *zCollName
 ){
   CollSeq *pColl;
-  if( zCollName==0 ) return 1;
   pColl = sqlite3ExprCompareCollSeq(pParse, pTerm->pExpr);
   if( sqlite3IsBinary(pColl) ) return 1;
+  if( zCollName==0 ) return 0;
   return sqlite3StrICmp(pColl->zName, zCollName)==0;
 }
 
@@ -437,15 +467,8 @@ static WhereTerm *whereScanNext(WhereScan *pScan){
                 }
                 assert(pX->pLeft);
                 if( pX->pLeft->op==TK_VECTOR ){
-                  /* A vector inequality such as (a,b)>(?,?). This term
-                  ** constrains only the first field, so the collation is
-                  ** that of the first pair of fields only. */
-                  Expr *pL = sqlite3VectorFieldSubexpr(pX->pLeft, 0);
-                  Expr *pR = sqlite3VectorFieldSubexpr(pX->pRight, 0);
                   assert( pTerm->u.x.iField==0 );
-                  assert( pX->op>=TK_GT && pX->op<=TK_GE );
-                  if( ExprHasProperty(pX, EP_Commuted) ) SWAP(Expr*, pL, pR);
-                  pColl = sqlite3BinaryCompareCollSeq(pParse, pL, pR);
+                  pColl = whereVectorTermCollSeq(pParse, pX);
                 }else{
                   pColl = sqlite3ExprCompareCollSeq(pParse, pX);
                 }
@@ -1120,13 +1143,21 @@ static SQLITE_NOINLINE void constructAutomaticIndex(
         ){
           Index *pPk = sqlite3PrimaryKeyIndex(pTable);
           CollSeq *pX = sqlite3ExprCompareCollSeq(pParse, pExpr);
-          int iPk = sqlite3TableColumnToIndex(pPk, iCol);
-          assert( iPk>=0 && iPk<pPk->nKeyCol );
-          if( sqlite3IsBinary(pX)
-           || sqlite3StrICmp(pPk->azColl[iPk], pX->zName)==0
-          ){
-            pkCols |= cMask;
+          int bOk = 1;
+          if( !sqlite3IsBinary(pX) ){
+            /* A PK column might appear more than once, with different
+            ** collations.  Every appearance must use the same collation. */
+            int iPk;
+            for(iPk=0; iPk<pPk->nKeyCol; iPk++){
+              if( pPk->aiColumn[iPk]==iCol
+               && sqlite3StrICmp(pPk->azColl[iPk], pX->zName)!=0
+              ){
+                bOk = 0;
+                break;
+              }
+            }
           }
+          if( bOk ) pkCols |= cMask;
         }
       }
     }
@@ -3257,6 +3288,8 @@ static int whereRangeVectorLen(
     idxaff = sqlite3TableColumnAffinity(pIdx->pTable, pLhs->iColumn);
     if( aff!=idxaff ) break;
 
+    /* A column of a sub-select has no collating sequence. */
+    pRhs = sqlite3VectorFieldCollExpr(pTerm->pExpr->pRight, i);
     if( ExprHasProperty(pTerm->pExpr, EP_Commuted) ) SWAP(Expr*, pRhs, pLhs);
     pColl = sqlite3BinaryCompareCollSeq(pParse, pLhs, pRhs);
     if( pColl==0 ) break;
@@ -4348,10 +4381,9 @@ static int whereLoopAddBtree(
                pProbe->zName, m==0 ? "is" : "is not"));
             pNew->wsFlags = WHERE_IDX_ONLY | WHERE_INDEXED;
           }
-        }else if( m==TOPBIT
-               || (pProbe->bHasExpr && !pProbe->bHasVCol)
-               || pPartWC
-        ){
+        }else if( !pProbe->bHasVCol
+               && (m==TOPBIT || pProbe->bHasExpr || pPartWC)
+        ){ 
           u32 isCov = whereIsCoveringIndex(pWInfo, pProbe, pSrc->iCursor,
                                            pPartWC);
           if( isCov==0 ){
@@ -4597,8 +4629,10 @@ static int whereLoopAddVirtualOne(
       if( iTerm>mxTerm ) mxTerm = iTerm;
       testcase( iTerm==15 );
       testcase( iTerm==16 );
+      testcase( iTerm==31 );
+      testcase( iTerm==32 );
       if( pUsage[i].omit ){
-        if( i<16 && ((1<<i)&mNoOmit)==0 ){
+        if( i<16 && iTerm<16 && ((1<<i)&mNoOmit)==0 ){
           testcase( i!=iTerm );
           pNew->u.vtab.omitMask |= 1<<iTerm;
         }else{
@@ -4608,7 +4642,7 @@ static int whereLoopAddVirtualOne(
           pNew->u.vtab.bOmitOffset = 1;
         }
       }
-      if( SMASKBIT32(i) & pHidden->mHandleIn ){
+      if( iTerm<32 && (SMASKBIT32(i) & pHidden->mHandleIn)!=0 ){
         pNew->u.vtab.mHandleIn |= MASKBIT32(iTerm);
       }else if( (pTerm->eOperator & WO_IN)!=0 ){
         /* A virtual table that is constrained by an IN clause may not
@@ -4706,7 +4740,11 @@ const char *sqlite3_vtab_collation(sqlite3_index_info *pIdxInfo, int iCons){
     int iTerm = pIdxInfo->aConstraint[iCons].iTermOffset;
     Expr *pX = termFromWhereClause(pHidden->pWC, iTerm)->pExpr;
     if( pX->pLeft ){
-      pC = sqlite3ExprCompareCollSeq(pHidden->pParse, pX);
+      if( pX->pLeft->op==TK_VECTOR ){
+        pC = whereVectorTermCollSeq(pHidden->pParse, pX);
+      }else{
+        pC = sqlite3ExprCompareCollSeq(pHidden->pParse, pX);
+      }
     }
     zRet = (pC ? pC->zName : sqlite3StrBINARY);
   }
@@ -5583,12 +5621,16 @@ static i8 wherePathSatisfiesOrderBy(
         if( isMatch && (pOrderBy->a[i].fg.sortFlags & KEYINFO_ORDER_BIGNULL) ){
           if( j==pLoop->u.btree.nEq 
            && (j<nKeyCol||HasRowid(pIndex->pTable)||!IsPrimaryKeyIndex(pIndex))
+           && (pLoop->wsFlags & WHERE_IN_SEEKSCAN)==0
           ){
             /* If this is the PK of a WITHOUT ROWID table, do not use any
             ** field past nKeyCol for a NULLS LAST sort. If ALTER TABLE has
             ** been used to add columns to the table, this field may not
             ** be present in all records, which causes problems for the seeks
-            ** used by NULLS LAST sorts.  */
+            ** used by NULLS LAST sorts.
+            **
+            ** The NULLS LAST sort is not used together with the IN seek-scan
+            ** optimization.  See bug 2026-12-24T14:05:43Z. */
             pLoop->wsFlags |= WHERE_BIGNULL_SORT;
           }else{
             isMatch = 0;
@@ -6482,8 +6524,11 @@ static SQLITE_NOINLINE void whereInterstageHeuristic(WhereInfo *pWInfo){
     WhereLoop *p = pWInfo->a[i].pWLoop;
     if( p==0 ) break;
     if( (p->wsFlags & WHERE_VIRTUALTABLE)!=0 ){
-      /* Treat a vtab scan as similar to a full-table scan */
-      break;
+      /* A vtab loop that uses no constraints is similar to a full-table
+      ** scan, so break out of the loop. One that does use constraints
+      ** is treated like an index - so continue with the next loop. */
+      if( p->nLTerm==0 ) break;
+      continue;
     }
     if( (p->wsFlags & (WHERE_COLUMN_EQ|WHERE_COLUMN_NULL|WHERE_COLUMN_IN))!=0 ){
       u8 iTab = p->iTab;
@@ -6851,11 +6896,21 @@ static SQLITE_NOINLINE void whereAddIndexedExpr(
   pTab = pIdx->pTable;
   for(i=0; i<pIdx->nColumn; i++){
     Expr *pExpr;
+    Expr *pX;
     int j = pIdx->aiColumn[i];
     if( j==XN_EXPR ){
       pExpr = pIdx->aColExpr->a[i].pExpr;
     }else if( j>=0 && (pTab->aCol[j].colFlags & COLFLAG_VIRTUAL)!=0 ){
       pExpr = sqlite3ColumnExpr(pTab, &pTab->aCol[j]);
+      /* The index affinity string does not distinguish REAL from the other
+      ** numeric affinities, so check for that mismatch here. */
+      if( (pTab->aCol[j].affinity==SQLITE_AFF_REAL)
+           !=(sqlite3ExprAffinity(pExpr)==SQLITE_AFF_REAL) ) continue;
+      /* CAST(x AS NUMERIC) leaves a large REAL value unchanged, but
+      ** storing that value in the column converts it to INTEGER. */
+      pX = sqlite3ExprSkipCollateAndLikely(pExpr);
+      if( ALWAYS(pX) && pX->op==TK_CAST
+       && sqlite3ExprAffinity(pX)==SQLITE_AFF_NUMERIC ) continue;
     }else{
       continue;
     }
@@ -6890,8 +6945,9 @@ static SQLITE_NOINLINE void whereAddIndexedExpr(
 
 /*
 ** Set the reverse-scan order mask to one for all tables in the query
-** with the exception of MATERIALIZED common table expressions that have
-** their own internal ORDER BY clauses.
+** except subqueries marked SF_OrderByReqd, such as the subquery that
+** sqlite3WindowRewrite() creates to sort rows for window functions.
+** The order of rows from those subqueries must be preserved.
 **
 ** This implements the PRAGMA reverse_unordered_selects=ON setting.
 ** (Also SQLITE_DBCONFIG_REVERSE_SCANORDER).
@@ -6900,10 +6956,8 @@ static SQLITE_NOINLINE void whereReverseScanOrder(WhereInfo *pWInfo){
   int ii;
   for(ii=0; ii<pWInfo->pTabList->nSrc; ii++){
     SrcItem *pItem = &pWInfo->pTabList->a[ii];
-    if( !pItem->fg.isCte
-     || pItem->u2.pCteUse->eM10d!=M10d_Yes
-     || NEVER(pItem->fg.isSubquery==0)
-     || pItem->u4.pSubq->pSelect->pOrderBy==0
+    if( !pItem->fg.isSubquery
+     || (pItem->u4.pSubq->pSelect->selFlags & SF_OrderByReqd)==0
     ){
       pWInfo->revMask |= MASKBIT(ii);
     }
@@ -7356,6 +7410,7 @@ WhereInfo *sqlite3WhereBegin(
   */
   if( pWInfo->nLevel>=2
    && OptimizationEnabled(db, SQLITE_BloomFilter)
+   && !sqlite3WhereMightRerunAfterWrite(pWInfo)
   ){
     whereCheckIfBloomFilterIsUseful(pWInfo);
   }
@@ -7698,6 +7753,29 @@ whereBeginError:
 #endif
 
 /*
+** Disable all entries on the Parse.pIdxEpr list that use index cursor
+** iIdxCur.  This is done when the loop that owns the cursor ends, since
+** the cursor is not valid, and might never have been opened, after that.
+*/
+static void disableIndexedExprs(Parse *pParse, int iIdxCur){
+  IndexedExpr *p = pParse->pIdxEpr;
+  while( p ){
+    if( p->iIdxCur==iIdxCur ){
+#ifdef WHERETRACE_ENABLED
+      if( sqlite3WhereTrace & 0x200 ){
+        sqlite3DebugPrintf("Disable pParse->pIdxEpr term {%d,%d}\n",
+                            p->iIdxCur, p->iIdxCol);
+        if( sqlite3WhereTrace & 0x5000 ) sqlite3ShowExpr(p->pExpr);
+      }
+#endif
+      p->iDataCur = -1;
+      p->iIdxCur = -1;
+    }
+    p = p->pIENext;
+  }
+}
+
+/*
 ** Generate the end of the WHERE loop.  See comments on
 ** sqlite3WhereBegin() for additional information.
 */
@@ -7773,7 +7851,8 @@ void sqlite3WhereEnd(WhereInfo *pWInfo){
       ** successful row, it should break out of itself. */
       sqlite3VdbeAddOp2(v, OP_Goto, 0, pLevel->addrBrk);
       VdbeComment((v, "EXISTS break %d", i));
-    }else if( pLevel->addrDeleteCont ){
+    }
+    if( pLevel->addrDeleteCont ){
       /* An inner loop matched no rows on this auto-index driven loop and
       ** there are outer loops.  So delete the auto-index entry to avoid
       ** future unnecessary work. */
@@ -7955,6 +8034,11 @@ void sqlite3WhereEnd(WhereInfo *pWInfo){
     */
     if( pLevel->pRJ ){
       sqlite3WhereRightJoinLoop(pWInfo, i, pLevel);
+      if( (pLoop->wsFlags & WHERE_INDEXED)!=0
+       && pLoop->u.btree.pIndex->bHasExpr
+      ){
+        disableIndexedExprs(pParse, pLevel->iIdxCur);
+      }
       continue;
     }
 
@@ -7995,23 +8079,7 @@ void sqlite3WhereEnd(WhereInfo *pWInfo){
       }else{
         last = pWInfo->iEndWhere;
       }
-      if( pIdx->bHasExpr ){
-        IndexedExpr *p = pParse->pIdxEpr;
-        while( p ){
-          if( p->iIdxCur==pLevel->iIdxCur ){
-#ifdef WHERETRACE_ENABLED
-            if( sqlite3WhereTrace & 0x200 ){
-              sqlite3DebugPrintf("Disable pParse->pIdxEpr term {%d,%d}\n",
-                                  p->iIdxCur, p->iIdxCol);
-              if( sqlite3WhereTrace & 0x5000 ) sqlite3ShowExpr(p->pExpr);
-            }
-#endif
-            p->iDataCur = -1;
-            p->iIdxCur = -1;
-          }
-          p = p->pIENext;
-        }
-      }
+      if( pIdx->bHasExpr ) disableIndexedExprs(pParse, pLevel->iIdxCur);
       k = pLevel->addrBody + 1;
 #ifdef SQLITE_DEBUG
       if( db->flags & SQLITE_VdbeAddopTrace ){
@@ -8044,7 +8112,12 @@ void sqlite3WhereEnd(WhereInfo *pWInfo){
 #endif
           if( !HasRowid(pTab) ){
             Index *pPk = sqlite3PrimaryKeyIndex(pTab);
-            x = pPk->aiColumn[x];
+            assert( pPk!=0 );
+            if( NEVER(((u32)x)>=pPk->nColumn) ){
+              x = 0;
+            }else{
+              x = pPk->aiColumn[x];
+            }
             assert( x>=0 );
           }else{
             testcase( x!=sqlite3StorageColumnToTable(pTab,x) );

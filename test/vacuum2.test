@@ -279,4 +279,100 @@ do_test 7.3 {
   set res
 } {{CREATE TABLE t(a, b, c)} {CREATE INDEX ti ON t(c)} 1 2 3 ok}
 
+#-------------------------------------------------------------------------
+# Bug 2026-12-04T11:38:05Z sqlite.org/bugs/info/dc362e6e710c2993
+# Rows returned by an INSERT...RETURNING statement found in a corrupt
+# sqlite_schema table must not be run as more SQL by VACUUM.
+#
+reset_db
+sqlite3_db_config db DEFENSIVE 0
+do_execsql_test 8.0 {
+  CREATE TABLE t(x);
+  CREATE TABLE r(s);
+  INSERT INTO r VALUES('INSERT INTO t SELECT s FROM r RETURNING x');
+  PRAGMA writable_schema=ON;
+  INSERT INTO sqlite_schema(type,name,tbl_name,rootpage,sql)
+    VALUES('table','evil','evil',1,(SELECT s FROM r));
+}
+do_catchsql_test 8.1 {
+  VACUUM;
+} {0 {}}
+do_execsql_test 8.2 {
+  SELECT count(*) FROM t;
+} {1}
+
+#-------------------------------------------------------------------------
+# An index on sqlite_schema read from a corrupt database file must be
+# rejected.  Otherwise VACUUM reads its schema SQL from that index, which
+# can hold any SQL at all.
+#
+if {[permutation]!="inmemory_journal"} {
+
+reset_db
+sqlite3_db_config db DEFENSIVE 0
+do_execsql_test 9.0 {
+  CREATE TABLE x(type TEXT,name TEXT,tbl_name TEXT,rootpage INT,sql TEXT);
+  CREATE INDEX ix ON x(type,name,sql,rootpage)
+   WHERE type='table' AND name<>'sqlite_sequence' AND coalesce(rootpage,1)>0;
+  INSERT INTO x VALUES('table','evil','evil',NULL,'CREATE TABLE evil(y)');
+  PRAGMA writable_schema=ON;
+  UPDATE sqlite_schema SET tbl_name='sqlite_master',
+    sql=replace(sql,'ON x(','ON sqlite_master(') WHERE name='ix';
+}
+db close
+sqlite3 db test.db
+do_catchsql_test 9.1 {
+  VACUUM;
+} {1 {database disk image is malformed}}
+do_catchsql_test 9.2 {
+  SELECT name FROM sqlite_schema;
+} {1 {malformed database schema (ix) - table sqlite_master may not be indexed}}
+
+}
+
+#-------------------------------------------------------------------------
+# Bug 2026-12-24 https://sqlite.org/bugs/info/58457979e9249776
+#
+# VACUUM must not run the SELECT of a CREATE TABLE AS SELECT found in a
+# corrupt sqlite_schema.  The IF NOT EXISTS clause causes the entry to be
+# skipped when the schema is loaded, and the upper-case name is not
+# excluded by the VACUUM query that skips sqlite_sequence.
+#
+reset_db
+database_may_be_corrupt
+sqlite3_db_config db DEFENSIVE 0
+proc vacuum2_secret {} { set ::vacuum2_called 1; return 1 }
+do_execsql_test 10.0 {
+  CREATE TABLE t1(a INTEGER PRIMARY KEY AUTOINCREMENT, b);
+  DROP TABLE t1;
+  PRAGMA writable_schema=ON;
+  INSERT INTO sqlite_schema
+    SELECT 'table','SQLITE_SEQUENCE','SQLITE_SEQUENCE',rootpage,
+      'CREATE TABLE IF NOT EXISTS sqlite_sequence AS '
+      || 'SELECT c AS name, secret() AS seq FROM temp.t3'
+    FROM sqlite_schema WHERE name='sqlite_sequence';
+}
+db close
+sqlite3 db test.db
+db func secret -directonly vacuum2_secret
+set ::vacuum2_called 0
+do_execsql_test 10.1 {
+  CREATE TEMP TABLE t3(c);
+  INSERT INTO t3 VALUES('private');
+}
+do_catchsql_test 10.2 {
+  VACUUM;
+} {1 {database disk image is malformed}}
+do_catchsql_test 10.3 {
+  VACUUM INTO 'test2.db';
+} {1 {database disk image is malformed}}
+do_test 10.4 {
+  set ::vacuum2_called
+} {0}
+do_execsql_test 10.5 {
+  SELECT count(*) FROM main.sqlite_sequence;
+} {0}
+forcedelete test2.db
+database_never_corrupt
+
 finish_test

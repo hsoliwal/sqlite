@@ -1340,6 +1340,7 @@ static int readSuperJournal(sqlite3_file *pJrnl, u64 nSuper, char **pzSuper){
   u32 len;                   /* Length in bytes of super-journal name */
   i64 szJ;                   /* Total size in bytes of journal file pJrnl */
   u32 cksum;                 /* MJ checksum value read from journal */
+  u32 cksum2;                /* Alternative checksum, with signed bytes */
   unsigned char aMagic[8];   /* A buffer to hold the magic header */
   char *zOut = 0;
 
@@ -1363,10 +1364,17 @@ static int readSuperJournal(sqlite3_file *pJrnl, u64 nSuper, char **pzSuper){
     zOut = &zOut[4];
     if( SQLITE_OK==(rc = sqlite3OsRead(pJrnl, zOut, len, szJ-16-len)) ){
       u32 u;                   /* Unsigned loop counter */
-      /* See if the checksum matches the super-journal name */
+      /* See if the checksum matches the super-journal name.  Older
+      ** versions summed the bytes as the native "char" type, which is
+      ** signed on some platforms and unsigned on others.  Accept either
+      ** interpretation so that a journal written on one kind of platform
+      ** can be recovered on the other. */
+      cksum2 = cksum;
       for(u=0; u<len; u++){
-        cksum -= zOut[u];
+        cksum -= ((u8*)zOut)[u];
+        cksum2 -= ((i8*)zOut)[u];
       }
+      if( cksum2==0 ) cksum = 0;
     }
     if( rc!=SQLITE_OK                        /* Couldn't read the name */
      || !pagerIsSuperJrnlName(zOut)          /* Name is not valid */
@@ -1620,6 +1628,10 @@ static int writeJournalHdr(Pager *pPager){
 ** is set to the value read from the journal header. SQLITE_OK is returned
 ** in this case.
 **
+** If the header is the first in the journal file, *pPageSize is set to the
+** page-size used by the journal. Otherwise, *pPageSize is not modified. This
+** function does not change the page-size of the pager itself.
+**
 ** If the journal header file appears to be corrupted, SQLITE_DONE is
 ** returned and *pNRec and *PDbSize are undefined.  If JOURNAL_HDR_SZ bytes
 ** cannot be read from the journal file an error code is returned.
@@ -1629,7 +1641,8 @@ static int readJournalHdr(
   int isHot,
   i64 journalSize,             /* Size of the open journal file in bytes */
   u32 *pNRec,                  /* OUT: Value read from the nRec field */
-  u32 *pDbSize                 /* OUT: Value of original database size field */
+  u32 *pDbSize,                /* OUT: Value of original database size field */
+  u32 *pPageSize               /* OUT: Page-size (set for first header only) */
 ){
   int rc;                      /* Return code */
   unsigned char aMagic[8];     /* A buffer to hold the magic header */
@@ -1672,6 +1685,9 @@ static int readJournalHdr(
   ){
     return rc;
   }
+  if( *pDbSize>SQLITE_MAX_PGNO ){
+    return SQLITE_DONE;
+  }
 
   if( pPager->journalOff==0 ){
     u32 iPageSize;               /* Page-size field of journal header */
@@ -1708,13 +1724,7 @@ static int readJournalHdr(
       */
       return SQLITE_DONE;
     }
-
-    /* Update the page-size to match the value read from the journal.
-    ** Use a testcase() macro to make sure that malloc failure within
-    ** PagerSetPagesize() is tested.
-    */
-    rc = sqlite3PagerSetPagesize(pPager, &iPageSize, -1);
-    testcase( rc!=SQLITE_OK );
+    *pPageSize = iPageSize;
 
     /* Update the assumed sector-size to match the value used by
     ** the process that created this journal. If this journal was
@@ -1744,10 +1754,13 @@ static int readJournalHdr(
 **   + 8 bytes: aJournalMagic[].
 **
 ** The super-journal page checksum is the sum of the bytes in the super-journal
-** name, where each byte is interpreted as a signed 8-bit integer.
+** name, where each byte is interpreted as a native "char".  Because "char"
+** is signed on some platforms and unsigned on others, readSuperJournal()
+** accepts a checksum computed either way.
 **
 ** If zSuper is a NULL pointer (occurs for a single database transaction),
-** this call is a no-op.
+** this call is a no-op.  It is also a no-op for a TEMP database, whose
+** journal has no name and so is never listed in the super-journal.
 */
 static int writeSuperJournal(Pager *pPager, const char *zSuper){
   int rc;                          /* Return code */
@@ -1760,7 +1773,8 @@ static int writeSuperJournal(Pager *pPager, const char *zSuper){
   assert( !pagerUseWal(pPager) );
   assert( zSuper==0 || pagerIsSuperJrnlName(zSuper) );
 
-  if( !zSuper
+  if( pPager->zJournal==0
+   || zSuper==0
    || pPager->journalMode==PAGER_JOURNALMODE_MEMORY
    || !isOpen(pPager->jfd)
   ){
@@ -2598,6 +2612,8 @@ static int pager_delsuper(Pager *pPager, const char *zSuper){
   char *zFree = 0;          /* Free this buffer */
   int bSeen = 0;            /* If super-journal contains pPager->zJournal */
 
+  assert( pPager->zJournal!=0 );
+
   /* Check if this looks like a real super-journal name. If it does not,
   ** return SQLITE_OK without attempting to delete it. This is to limit
   ** the degree to which a crafted journal file can be used to cause
@@ -2887,7 +2903,9 @@ static int pager_playback(Pager *pPager, int isHot){
   char *zSuper = 0;        /* Name of super-journal file if any */
   int needPagerReset;      /* True to reset page prior to first page rollback */
   int nPlayback = 0;       /* Total number of pages restored from journal */
-  u32 savedPageSize = pPager->pageSize;
+  u32 savedPageSize = pPager->pageSize;        /* Page-size to restore */
+  char *pSavedTmpSpace = pPager->pTmpSpace;    /* pTmpSpace to restore */
+  u32 szJrnlPage = savedPageSize;              /* Page-size of journal */
 
   /* Figure out how many records are in the journal.  Abort early if
   ** the journal is empty.
@@ -2908,6 +2926,10 @@ static int pager_playback(Pager *pPager, int isHot){
     rc = sqlite3OsAccess(pVfs, zSuper, SQLITE_ACCESS_EXISTS, &res);
   }
   if( rc!=SQLITE_OK || !res ){
+    /* If the super-journal is gone, the journal is stale. Make
+    ** pager_end_transaction() truncate or zero it, which it only does
+    ** when journalOff is non-zero. */
+    pPager->journalOff = szJ;
     goto end_playback;
   }
   pPager->journalOff = 0;
@@ -2923,7 +2945,7 @@ static int pager_playback(Pager *pPager, int isHot){
     ** it is corrupted, then a process must have failed while writing it.
     ** This indicates nothing more needs to be rolled back.
     */
-    rc = readJournalHdr(pPager, isHot, szJ, &nRec, &mxPg);
+    rc = readJournalHdr(pPager, isHot, szJ, &nRec, &mxPg, &szJrnlPage);
     if( rc!=SQLITE_OK ){
       if( rc==SQLITE_DONE ){
         rc = SQLITE_OK;
@@ -2931,14 +2953,38 @@ static int pager_playback(Pager *pPager, int isHot){
       goto end_playback;
     }
 
+    /* If this is a hot journal with a page-size different from that of the
+    ** pager, switch to the page-size of the journal. This is undone before
+    ** this function returns. So that the old page-size can be restored 
+    ** without allocating memory (and so cannot fail), do not use
+    ** sqlite3PagerSetPagesize().  */
+    assert( isHot==0 || sqlite3PcacheRefCount(pPager->pPCache)==0 );
+    if( isHot && szJrnlPage!=(u32)pPager->pageSize ){
+      char *pNew = (char*)sqlite3PageMalloc(szJrnlPage+8);
+      if( pNew==0 ){
+        rc = SQLITE_NOMEM_BKPT;
+        goto end_playback;
+      }
+      assert( pPager->pTmpSpace==pSavedTmpSpace );
+      memset(pNew+szJrnlPage, 0, 8);
+      pager_reset(pPager);
+      pPager->pTmpSpace = pNew;
+      pPager->pageSize = szJrnlPage;
+      pPager->lckPgno = (Pgno)(PENDING_BYTE/szJrnlPage) + 1;
+    }
+
     /* If nRec is 0xffffffff, then this journal was created by a process
     ** working in no-sync mode. This means that the rest of the journal
     ** file consists of pages, there are no more journal headers. Compute
     ** the value of nRec based on this assumption.
+    **
+    ** Such a header is normally the first in the journal, but a corrupt
+    ** hot journal might hold one later, so count only the pages that
+    ** follow this header.
     */
     if( nRec==0xffffffff ){
-      assert( pPager->journalOff==JOURNAL_HDR_SZ(pPager) );
-      nRec = (int)((szJ - JOURNAL_HDR_SZ(pPager))/JOURNAL_PG_SZ(pPager));
+      testcase( pPager->journalOff!=JOURNAL_HDR_SZ(pPager) );
+      nRec = (int)((szJ - pPager->journalOff)/JOURNAL_PG_SZ(pPager));
     }
 
     /* If nRec is 0 and this rollback is of a transaction created by this
@@ -3012,9 +3058,19 @@ static int pager_playback(Pager *pPager, int isHot){
   assert( 0 );
 
 end_playback:
-  if( rc==SQLITE_OK ){
-    rc = sqlite3PagerSetPagesize(pPager, &savedPageSize, -1);
+  /* If the page-size was changed by this function, restore it now. This 
+  ** must be done even if an error has occurred, as otherwise the pager and
+  ** b-tree layers would disagree about the page-size if this connection 
+  ** were used again. */
+  if( pPager->pTmpSpace!=pSavedTmpSpace ){
+    assert( isHot && pPager->eState==PAGER_OPEN );
+    sqlite3PageFree(pPager->pTmpSpace);
+    pPager->pTmpSpace = pSavedTmpSpace;
+    pPager->pageSize = savedPageSize;
+    pPager->lckPgno = (Pgno)(PENDING_BYTE/savedPageSize) + 1;
+    pPager->dbSize = 0;
   }
+  assert( (u32)pPager->pageSize==savedPageSize );
   /* Following a rollback, the database file should be back in its original
   ** state prior to the start of the transaction, so invoke the
   ** SQLITE_FCNTL_DB_UNCHANGED file-control method to disable the
@@ -3526,7 +3582,7 @@ static int pagerPlaybackSavepoint(Pager *pPager, PagerSavepoint *pSavepoint){
     u32 ii;            /* Loop counter */
     u32 nJRec = 0;     /* Number of Journal Records */
     u32 dummy;
-    rc = readJournalHdr(pPager, 0, szJ, &nJRec, &dummy);
+    rc = readJournalHdr(pPager, 0, szJ, &nJRec, &dummy, &dummy);
     assert( rc!=SQLITE_DONE );
 
     /*
@@ -3597,10 +3653,14 @@ static void pagerFixMaplimit(Pager *pPager){
   if( isOpen(fd) && fd->pMethods->iVersion>=3 ){
     sqlite3_int64 sz;
     sz = pPager->szMmap;
-    pPager->bUseFetch = (sz>0);
-    setGetterMethod(pPager);
+    if( sz>0 || pPager->nMmapOut==0 ){
+      pPager->bUseFetch = (sz>0);
+      setGetterMethod(pPager);
+    }
     sqlite3OsFileControlHint(pPager->fd, SQLITE_FCNTL_MMAP_SIZE, &sz);
   }
+#else
+  UNUSED_PARAMETER(pPager);
 #endif
 }
 

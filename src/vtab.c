@@ -264,12 +264,25 @@ static VTable *vtabDisconnectAll(sqlite3 *db, Table *p){
 }
 
 /*
+** Table p is a virtual table that is being removed from its schema. Move
+** all associated VTable objects to the sqlite3.pDisconnect lists of their
+** associated database connections. 
+*/
+void sqlite3VtabDisconnectAll(Table *p){
+  vtabDisconnectAll(0, p);
+}
+
+/*
 ** Table *p is a virtual table. This function removes the VTable object
 ** for table *p associated with database connection db from the linked
-** list in p->pVTab. It also decrements the VTable ref count. This is
-** used when closing database connection db to free all of its VTable
-** objects without disturbing the rest of the Schema object (which may
-** be being used by other shared-cache connections).
+** list in p->pVTab and moves it to the db->pDisconnect list.  The caller
+** must later call sqlite3VtabUnlockList() to decrement the VTable ref
+** count.  This is used when closing database connection db to free all
+** of its VTable objects without disturbing the rest of the Schema object
+** (which may be being used by other shared-cache connections).
+**
+** The xDisconnect method is not called here because it might run SQL
+** that changes the schema while the caller is walking it.
 */
 void sqlite3VtabDisconnect(sqlite3 *db, Table *p){
   VTable **ppVTab;
@@ -282,7 +295,8 @@ void sqlite3VtabDisconnect(sqlite3 *db, Table *p){
     if( (*ppVTab)->db==db  ){
       VTable *pVTab = *ppVTab;
       *ppVTab = pVTab->pNext;
-      sqlite3VtabUnlock(pVTab);
+      pVTab->pNext = db->pDisconnect;
+      db->pDisconnect = pVTab;
       break;
     }
   }
@@ -394,7 +408,7 @@ void sqlite3VtabBeginParse(
   Table *pTable;        /* The new virtual table */
   sqlite3 *db;          /* Database connection */
 
-  sqlite3StartTable(pParse, pName1, pName2, 0, 0, 1, ifNotExists);
+  sqlite3StartTable(pParse, pName1, pName2, 0, 0, pModuleName, ifNotExists);
   pTable = pParse->pNewTable;
   if( pTable==0 ) return;
   assert( 0==pTable->pIndex );
@@ -412,20 +426,6 @@ void sqlite3VtabBeginParse(
   pParse->sNameToken.n = (int)(
       &pModuleName->z[pModuleName->n] - pParse->sNameToken.z
   );
-
-#ifndef SQLITE_OMIT_AUTHORIZATION
-  /* Creating a virtual table invokes the authorization callback twice.
-  ** The first invocation, to obtain permission to INSERT a row into the
-  ** sqlite_schema table, has already been made by sqlite3StartTable().
-  ** The second call, to obtain permission to create the table, is made now.
-  */
-  if( pTable->u.vtab.azArg ){
-    int iDb = sqlite3SchemaToIndex(db, pTable->pSchema);
-    assert( iDb>=0 ); /* The database the table is being created in */
-    sqlite3AuthCheck(pParse, SQLITE_CREATE_VTABLE, pTable->zName,
-            pTable->u.vtab.azArg[0], pParse->db->aDb[iDb].zDbSName);
-  }
-#endif
 }
 
 /*
@@ -736,6 +736,11 @@ int sqlite3VtabCallConnect(Parse *pParse, Table *pTab){
 static int growVTrans(sqlite3 *db){
   const int ARRAY_INCR = 5;
 
+  if( sqlite3FaultSim(901) ){  /* Simulate an OOM */
+    sqlite3OomFault(db);
+    return SQLITE_NOMEM_BKPT;
+  }
+
   /* Grow the sqlite3.aVTrans array if required */
   if( (db->nVTrans%ARRAY_INCR)==0 ){
     VTable **aVTrans;
@@ -791,7 +796,9 @@ int sqlite3VtabCallCreate(sqlite3 *db, int iDb, const char *zTab, char **pzErr){
     *pzErr = sqlite3MPrintf(db, "no such module: %s", zMod);
     rc = SQLITE_ERROR;
   }else{
+    db->nSchemaLock++;
     rc = vtabCallConstructor(db, pTab, pMod, pMod->pModule->xCreate, pzErr);
+    db->nSchemaLock--;
   }
 
   /* Justification of ALWAYS():  The xConstructor method is required to
@@ -883,6 +890,9 @@ int sqlite3_declare_vtab(sqlite3 *db, const char *zCreateTable){
       Table *pNew = sParse.pNewTable;
       Index *pIdx;
       pTab->aCol = pNew->aCol;
+#if SQLITE_TABLE_COLUMN_HASH_SZ
+      memcpy(pTab->aHx, pNew->aHx, sizeof(pTab->aHx));
+#endif
       assert( IsOrdinaryTable(pNew) );
       sqlite3ExprListDelete(db, pNew->u.tab.pDfltList);
       pTab->nNVCol = pTab->nCol = pNew->nCol;
@@ -940,8 +950,10 @@ int sqlite3VtabCallDestroy(sqlite3 *db, int iDb, const char *zTab){
   int rc = SQLITE_OK;
   Table *pTab;
 
+  /* The table might already be gone if SQL run by a virtual table
+  ** method dropped it while this DROP TABLE was running. */
   pTab = sqlite3FindTable(db, zTab, db->aDb[iDb].zDbSName);
-  if( ALWAYS(pTab!=0)
+  if( pTab!=0
    && ALWAYS(IsVirtual(pTab))
    && ALWAYS(pTab->u.vtab.p!=0)
   ){
@@ -958,14 +970,25 @@ int sqlite3VtabCallDestroy(sqlite3 *db, int iDb, const char *zTab){
     if( xDestroy==0 ) xDestroy = p->pMod->pModule->xDisconnect;
     assert( xDestroy!=0 );
     pTab->nTabRef++;
+    /* Hold a reference so that a recursive DROP TABLE of the same table
+    ** from within xDestroy fails with SQLITE_LOCKED.  On success, the
+    ** xDestroy method frees the sqlite3_vtab, so the reference is only
+    ** released if xDestroy fails. */
+    p->pVtab->nRef++;
+    sqlite3VtabLock(p);
     rc = xDestroy(p->pVtab);
+    if( rc!=SQLITE_OK ) p->pVtab->nRef--;
     /* Remove the sqlite3_vtab* from the aVTrans[] array, if applicable */
     if( rc==SQLITE_OK ){
-      assert( pTab->u.vtab.p==p && p->pNext==0 );
       p->pVtab = 0;
-      pTab->u.vtab.p = 0;
-      sqlite3VtabUnlock(p);
+      assert( pTab->u.vtab.p==p || pTab->u.vtab.p==0 );
+      if( pTab->u.vtab.p==p ){
+        assert( p->pNext==0 );
+        pTab->u.vtab.p = 0;
+        sqlite3VtabUnlock(p);
+      }
     }
+    sqlite3VtabUnlock(p);
     sqlite3DeleteTable(db, pTab);
   }
 
@@ -1080,17 +1103,26 @@ int sqlite3VtabBegin(sqlite3 *db, VTable *pVTab){
     }
 
     /* Invoke the xBegin method. If successful, add the vtab to the
-    ** sqlite3.aVTrans[] array. */
-    rc = growVTrans(db);
+    ** sqlite3.aVTrans[] array.  Grow that array only after xBegin
+    ** returns, since xBegin might run SQL that ends the transaction
+    ** and frees the array. */
+    pVTab->pVtab->nRef++;  /* Do not let xBegin drop the table */
+    rc = pModule->xBegin(pVTab->pVtab);
+    pVTab->pVtab->nRef--;
     if( rc==SQLITE_OK ){
-      rc = pModule->xBegin(pVTab->pVtab);
-      if( rc==SQLITE_OK ){
-        int iSvpt = db->nStatement + db->nSavepoint;
-        addToVTrans(db, pVTab);
-        if( iSvpt && pModule->xSavepoint ){
-          pVTab->iSavepoint = iSvpt;
-          rc = pModule->xSavepoint(pVTab->pVtab, iSvpt-1);
-        }
+      int iSvpt;
+      rc = growVTrans(db);
+      if( rc!=SQLITE_OK ){
+        if( pModule->xRollback ) pModule->xRollback(pVTab->pVtab);
+        return rc;
+      }
+      iSvpt = db->nStatement + db->nSavepoint;
+      addToVTrans(db, pVTab);
+      if( iSvpt && pModule->xSavepoint ){
+        pVTab->iSavepoint = iSvpt;
+        pVTab->pVtab->nRef++;  /* Do not let xSavepoint drop the table */
+        rc = pModule->xSavepoint(pVTab->pVtab, iSvpt-1);
+        pVTab->pVtab->nRef--;
       }
     }
   }
@@ -1140,7 +1172,9 @@ int sqlite3VtabSavepoint(sqlite3 *db, int op, int iSavepoint){
         if( xMethod && pVTab->iSavepoint>iSavepoint ){
           u64 savedFlags = (db->flags & SQLITE_Defensive);
           db->flags &= ~(u64)SQLITE_Defensive;
+          pVTab->pVtab->nRef++;  /* Do not let xMethod drop the table */
           rc = xMethod(pVTab->pVtab, iSavepoint);
+          pVTab->pVtab->nRef--;
           db->flags |= savedFlags;
         }
         sqlite3VtabUnlock(pVTab);
@@ -1206,7 +1240,9 @@ FuncDef *sqlite3VtabOverloadFunction(
     }
   }
 #endif
+  db->nSchemaLock++;
   rc = pMod->xFindFunction(pVtab, nArg, pDef->zName, &xSFunc, &pArg);
+  db->nSchemaLock--;
   if( rc==0 ){
     return pDef;
   }
@@ -1227,6 +1263,35 @@ FuncDef *sqlite3VtabOverloadFunction(
   return pNew;
 }
 
+#ifndef SQLITE_OMIT_SHARED_CACHE
+/*
+** Virtual table pTab is about to be written by the statement being
+** compiled. If pTab is in a shared-cache database, arrange for the
+** statement to take a write-lock on each of pTab's shadow tables (as
+** identified by the module's xShadowName method) before it runs.
+**
+** Without this, the module's xUpdate method might fail with SQLITE_LOCKED
+** partway through, after it has already written some of its shadow tables.
+*/
+static void vtabLockShadowTables(Parse *pParse, Table *pTab){
+  sqlite3 *db = pParse->db;
+  int iDb = sqlite3SchemaToIndex(db, pTab->pSchema);
+  HashElem *k;
+
+  if( iDb==1 || !sqlite3BtreeSharable(db->aDb[iDb].pBt) ) return;
+  for(k=sqliteHashFirst(&pTab->pSchema->tblHash); k; k=sqliteHashNext(k)){
+    Table *pOther = sqliteHashData(k);
+    if( IsOrdinaryTable(pOther)
+     && sqlite3IsShadowTableOf(db, pTab, pOther->zName)
+    ){
+      sqlite3TableLock(pParse, iDb, pOther->tnum, 1, pOther->zName);
+    }
+  }
+}
+#else
+# define vtabLockShadowTables(x,y)
+#endif
+
 /*
 ** Make sure virtual table pTab is contained in the pParse->apVirtualLock[]
 ** array so that an OP_VBegin will get generated for it.  Add pTab to the
@@ -1242,6 +1307,7 @@ void sqlite3VtabMakeWritable(Parse *pParse, Table *pTab){
   for(i=0; i<pToplevel->nVtabLock; i++){
     if( pTab==pToplevel->apVtabLock[i] ) return;
   }
+  vtabLockShadowTables(pParse, pTab);
   n = (pToplevel->nVtabLock+1)*sizeof(pToplevel->apVtabLock[0]);
   apVtabLock = sqlite3Realloc(pToplevel->apVtabLock, n);
   if( apVtabLock ){

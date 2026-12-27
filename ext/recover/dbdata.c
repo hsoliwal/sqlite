@@ -201,6 +201,13 @@ static int dbdataConnect(
   (void)argv;
   (void)pzErr;
   sqlite3_vtab_config(db, SQLITE_VTAB_USES_ALL_SCHEMAS);
+
+  /* These tables expose the raw content of the database pages of any
+  ** attached database, in the same way as sqlite_dbpage. And, like
+  ** sqlite_dbpage, they may only be used from top-level SQL, not from
+  ** within triggers or views. Otherwise a view or trigger in the schema
+  ** of one database could be used to read the content of another.  */
+  sqlite3_vtab_config(db, SQLITE_VTAB_DIRECTONLY);
   if( rc==SQLITE_OK ){
     pTab = (DbdataTable*)sqlite3_malloc64(sizeof(DbdataTable));
     if( pTab==0 ){
@@ -595,7 +602,7 @@ static int dbdataNext(sqlite3_vtab_cursor *pCursor){
         if( pCsr->bOnePage==0 && pCsr->iPgno>pCsr->szDb ) return SQLITE_OK;
         rc = dbdataLoadPage(pCsr, pCsr->iPgno, &pCsr->aPage, &pCsr->nPage);
         if( rc!=SQLITE_OK ) return rc;
-        if( pCsr->aPage && pCsr->nPage>=256 ) break;
+        if( pCsr->aPage && pCsr->nPage>=256 && pCsr->nPage<=65536 ) break;
         sqlite3_free(pCsr->aPage);
         pCsr->aPage = 0;
         if( pCsr->bOnePage ) return SQLITE_OK;
@@ -723,9 +730,13 @@ static int dbdataNext(sqlite3_vtab_cursor *pCursor){
                 int nOvfl = 0;
                 int nCopy;
                 rc = dbdataLoadPage(pCsr, pgnoOvfl, &aOvfl, &nOvfl);
-                assert( rc!=SQLITE_OK || aOvfl==0 || nOvfl==pCsr->nPage );
                 if( rc!=SQLITE_OK ) return rc;
-                if( aOvfl==0 ) break;
+                if( aOvfl==0 || nOvfl<U ){
+                  /* A page returned by a "()" function might be shorter
+                  ** than the b-tree page.  Treat it as missing. */
+                  sqlite3_free(aOvfl);
+                  break;
+                }
 
                 nCopy = U-4;
                 if( nCopy>nRem ) nCopy = nRem;
