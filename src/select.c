@@ -319,32 +319,36 @@ int sqlite3ColumnIndex(Table *pTab, const char *zCol){
   int i;
   u8 h;
   const Column *aCol;
-  int nCol;
+  const Column *pCol;
+  const Column *pEnd;
 
   h = sqlite3StrIHash(zCol);
   aCol = pTab->aCol;
-  nCol = pTab->nCol;
 
+#if SQLITE_TABLE_COLUMN_HASH_SZ
   /* See if the aHx gives us a lucky match */
   i = pTab->aHx[h % sizeof(pTab->aHx)];
-  assert( i<nCol );
+  assert( i<pTab->nCol );
   if( aCol[i].hName==h
    && sqlite3StrICmp(aCol[i].zCnName, zCol)==0
   ){
     return i;
   }
+#endif
 
-  /* No lucky match from the hash table.  Do a full search. */
-  i = 0;
-  while( 1 /*exit-by-break*/ ){
-    if( aCol[i].hName==h
-     && sqlite3StrICmp(aCol[i].zCnName, zCol)==0
+  /* No lucky match from the hash table (or no hash table at all):
+  ** Do a full search.  Stepping a pointer, rather than an index,
+  ** makes this loop faster. */
+  pCol = aCol;
+  pEnd = &aCol[pTab->nCol];
+  do{
+    if( pCol->hName==h
+     && sqlite3StrICmp(pCol->zCnName, zCol)==0
     ){
-      return i;
+      return (int)(pCol - aCol);
     }
-    i++;
-    if( i>=nCol ) break;
-  }
+    pCol++;
+  }while( pCol<pEnd );
   return -1;
 }
 
@@ -524,6 +528,24 @@ static void clearOuterOnExpr(Expr *p, int iTable){
 }
 
 /*
+** Return a TK_COLUMN expression for column iCol of the iSrc-th entry of
+** pSrc, for use in the join constraint of a USING clause or NATURAL
+** join, and mark that column as used.  Check with the authorizer that the
+** column may be read, so that the join cannot be used to test the values
+** of a column that the authorizer denies.
+*/
+static Expr *joinColumnExpr(Parse *pParse, SrcList *pSrc, int iSrc, int iCol){
+  Expr *pE = sqlite3CreateColumnExpr(pParse->db, pSrc, iSrc, iCol);
+  sqlite3SrcItemColumnUsed(&pSrc->a[iSrc], iCol);
+#ifndef SQLITE_OMIT_AUTHORIZATION
+  if( pE && pParse->db->xAuth ){
+    sqlite3AuthRead(pParse, pE, pE->y.pTab->pSchema, pSrc);
+  }
+#endif
+  return pE;
+}
+
+/*
 ** This routine processes the join information for a SELECT statement.
 **
 **   *  A NATURAL join is converted into a USING join.  After that, we
@@ -603,7 +625,6 @@ static int sqlite3ProcessJoin(Parse *pParse, Select *p){
     */
     if( pRight->fg.isUsing ){
       IdList *pList = pRight->u3.pUsing;
-      sqlite3 *db = pParse->db;
       assert( pList!=0 );
       for(j=0; j<pList->nId; j++){
         char *zName;     /* Name of the term in the USING clause */
@@ -624,8 +645,7 @@ static int sqlite3ProcessJoin(Parse *pParse, Select *p){
             "not present in both tables", zName);
           return 1;
         }
-        pE1 = sqlite3CreateColumnExpr(db, pSrc, iLeft, iLeftCol);
-        sqlite3SrcItemColumnUsed(&pSrc->a[iLeft], iLeftCol);
+        pE1 = joinColumnExpr(pParse, pSrc, iLeft, iLeftCol);
         if( (pSrc->a[0].fg.jointype & JT_LTORJ)!=0 && pParse->nErr==0 ){
           /* This branch runs if the query contains one or more RIGHT or FULL
           ** JOINs.  If only a single table on the left side of this join
@@ -654,8 +674,7 @@ static int sqlite3ProcessJoin(Parse *pParse, Select *p){
               break;
             }
             pFuncArgs = sqlite3ExprListAppend(pParse, pFuncArgs, pE1);
-            pE1 = sqlite3CreateColumnExpr(db, pSrc, iLeft, iLeftCol);
-            sqlite3SrcItemColumnUsed(&pSrc->a[iLeft], iLeftCol);
+            pE1 = joinColumnExpr(pParse, pSrc, iLeft, iLeftCol);
           }
           if( pFuncArgs ){
             pFuncArgs = sqlite3ExprListAppend(pParse, pFuncArgs, pE1);
@@ -668,8 +687,7 @@ static int sqlite3ProcessJoin(Parse *pParse, Select *p){
           assert( pE1!=0 );
           ExprSetProperty(pE1, EP_CanBeNull);
         }
-        pE2 = sqlite3CreateColumnExpr(db, pSrc, i+1, iRightCol);
-        sqlite3SrcItemColumnUsed(pRight, iRightCol);
+        pE2 = joinColumnExpr(pParse, pSrc, i+1, iRightCol);
         pEq = sqlite3PExpr(pParse, TK_EQ, pE1, pE2);
         assert( pE2!=0 || pEq==0 );
         if( pEq ){
@@ -679,6 +697,7 @@ static int sqlite3ProcessJoin(Parse *pParse, Select *p){
           pEq->w.iJoin = pE2->iTable;
         }
         p->pWhere = sqlite3ExprAnd(pParse, p->pWhere, pEq);
+        if( pParse->nErr ) return 1;
       }
     }
 
@@ -1108,16 +1127,18 @@ static void fixDistinctOpenEph(
 ** for all cursors required to evaluate all selected expressions. Finally.
 ** output variable (*ppExtra) is set to an expression list containing
 ** expressions for all extra PK values that should be stored in the
-** sorter records.
+** sorter records.  No more than mxExtra such expressions are added.
 */
 static void selectExprDefer(
   Parse *pParse,                  /* Leave any error here */
   SortCtx *pSort,                 /* Sorter context */
   ExprList *pEList,               /* Expressions destined for sorter */
-  ExprList **ppExtra              /* Expressions to append to sorter record */
+  ExprList **ppExtra,             /* Expressions to append to sorter record */
+  int mxExtra                     /* Maximum number of extra expressions */
 ){
   int i;
   int nDefer = 0;
+  int nExtra = 0;                 /* Number of expressions in pExtra */
   ExprList *pExtra = 0;
   for(i=0; i<pEList->nExpr; i++){
     struct ExprList_item *pItem = &pEList->a[i];
@@ -1146,6 +1167,11 @@ static void selectExprDefer(
               pPk = sqlite3PrimaryKeyIndex(pTab);
               nKey = pPk->nKeyCol;
             }
+            if( nExtra+nKey>mxExtra ){
+              /* Too many fields for the sorter record.  Do not defer. */
+              continue;
+            }
+            nExtra += nKey;
             for(k=0; k<nKey; k++){
               Expr *pNew = sqlite3PExpr(pParse, TK_COLUMN, 0, 0);
               if( pNew ){
@@ -1315,16 +1341,35 @@ static void selectInnerLoop(
         }
       }
 #ifdef SQLITE_ENABLE_SORTER_REFERENCES
-      selectExprDefer(pParse, pSort, p->pEList, &pExtra);
+      if( pParse->db->mallocFailed==0 ){
+        /* Keep the sorter record within the 32767-field limit of
+        ** VdbeCursor.nField. */
+        selectExprDefer(pParse, pSort, p->pEList, &pExtra,
+                32767 - sqlite3VdbeGetOp(v, pSort->addrSortIndex)->p2);
+      }
       if( pExtra && pParse->db->mallocFailed==0 ){
         /* If there are any extra PK columns to add to the sorter records,
         ** allocate extra memory cells and adjust the OpenEphemeral
         ** instruction to account for the larger records. This is only
         ** required if there are one or more WITHOUT ROWID tables with
-        ** composite primary keys in the SortCtx.aDefer[] array.  */
+        ** composite primary keys in the SortCtx.aDefer[] array.  The
+        ** KeyInfo is replaced by a larger one, since its aColl[] array
+        ** must have a slot for every field. */
         VdbeOp *pOp = sqlite3VdbeGetOp(v, pSort->addrSortIndex);
-        pOp->p2 += (pExtra->nExpr - pSort->nDefer);
-        pOp->p4.pKeyInfo->nAllField += (pExtra->nExpr - pSort->nDefer);
+        KeyInfo *pOld = pOp->p4.pKeyInfo;
+        int nAdd = pExtra->nExpr - pSort->nDefer;
+        pOp->p2 += nAdd;
+        if( nAdd>0 ){
+          KeyInfo *pNew = sqlite3KeyInfoAlloc(pParse->db, pOld->nKeyField,
+                                 pOld->nAllField - pOld->nKeyField + nAdd);
+          if( pNew ){
+            memcpy(pNew->aColl, pOld->aColl,
+                   pOld->nAllField*sizeof(CollSeq*));
+            memcpy(pNew->aSortFlags, pOld->aSortFlags, pOld->nAllField);
+            sqlite3KeyInfoUnref(pOld);
+            pOp->p4.pKeyInfo = pNew;
+          }
+        }
         pParse->nMem += pExtra->nExpr;
       }
 #endif
@@ -1350,7 +1395,7 @@ static void selectInnerLoop(
       testcase( eDest==SRT_Output );
       assert( eDest==SRT_Set || eDest==SRT_Mem
            || eDest==SRT_Coroutine || eDest==SRT_Output
-           || eDest==SRT_Upfrom );
+           || eDest==SRT_Upfrom || eDest==SRT_Discard );
     }
     sRowLoadInfo.regResult = regResult;
     sRowLoadInfo.ecelFlags = ecelFlags;
@@ -1597,6 +1642,10 @@ static void selectInnerLoop(
     */
     default: {
       assert( eDest==SRT_Discard );
+      if( pSort ){
+        pushOntoSorter(pParse, pSort, p, regResult, regOrig, nResultCol,
+                       nPrefixReg);
+      }
       break;
     }
 #endif
@@ -1780,7 +1829,10 @@ static void generateSortTail(
   int iSortTab;                   /* Sorter cursor to read from */
   int i;
   int bSeq;                       /* True if sorter record includes seq. no. */
-  int nRefKey = 0;
+#ifdef SQLITE_ENABLE_SORTER_REFERENCES
+  int nRefKey = 0;                /* Largest PK among deferred tables */
+#endif
+  int nRefCol = 0;                /* Total PK columns of deferred tables */
   struct ExprList_item *aOutEx = p->pEList->a;
 #ifdef SQLITE_ENABLE_STMT_SCANSTATUS
   int addrExplain;                /* Address of OP_Explain instruction */
@@ -1817,6 +1869,7 @@ static void generateSortTail(
                       sqlite3VdbeCurrentAddr(v)+1);
     VdbeCoverage(v);
     nRefKey = MAX(nRefKey, pSort->aDefer[i].nKey);
+    nRefCol += pSort->aDefer[i].nKey;
   }
 #endif
 
@@ -1843,7 +1896,7 @@ static void generateSortTail(
       addrOnce = sqlite3VdbeAddOp0(v, OP_Once); VdbeCoverage(v);
     }
     sqlite3VdbeAddOp3(v, OP_OpenPseudo, iSortTab, regSortOut,
-        nKey+1+nColumn+nRefKey);
+        nKey+1+nColumn+nRefCol);
     if( addrOnce ) sqlite3VdbeJumpHere(v, addrOnce);
     addr = 1 + sqlite3VdbeAddOp2(v, OP_SorterSort, iTab, addrBreak);
     VdbeCoverage(v);
@@ -1945,6 +1998,9 @@ static void generateSortTail(
       }else{
         sqlite3VdbeAddOp4Int(v, OP_IdxInsert, iParm, r1, regRow, i2);
       }
+      break;
+    }
+    case SRT_Discard: {
       break;
     }
     default: {
@@ -2485,6 +2541,16 @@ void sqlite3SubqueryColumnTypes(
       }
       if( pCol->affinity>=SQLITE_AFF_NUMERIC && p->op==TK_CAST ){
         pCol->affinity = SQLITE_AFF_FLEXNUM;
+      }
+    }
+    if( pCol->affinity==SQLITE_AFF_TEXT ){
+      /* Remember if the column might hold a number despite TEXT affinity,
+      ** as the USING column of a FULL JOIN can. */
+      for(pS2=pSelect; pS2; pS2=pS2->pNext){
+        if( sqlite3ExprTextMayBeNumeric(pS2->pEList->a[i].pExpr) ){
+          pCol->colFlags |= COLFLAG_NOTTEXT;
+          break;
+        }
       }
     }
     zType = columnType(&sNC, p, 0, 0, 0);
@@ -3045,6 +3111,17 @@ static int selectIsUnionAll(Select *p){
 }
 
 /*
+** Return TRUE if p is preceded by zero or more UNION operators, and
+** then zero or more UNION ALL operators.  If there are any EXCEPT
+** or INTERSECT operators to the left of p, or if any UNION operator
+** to the left of p comes before a UNION ALL operator, then return FALSE.
+*/
+static int selectIsUnionAndUnionAll(Select *p){
+  for(p=p->pPrior; p->pPrior && p->op==TK_UNION; p=p->pPrior){}
+  return selectIsUnionAll(p);
+}
+
+/*
 ** Return TRUE if p is a UNION with a LIMIT of exactly 1 and no OFFSET
 ** clause.  This is a precondition for a couple of related optimizations.
 **
@@ -3155,7 +3232,8 @@ static int multiSelect(
     /* If the compound has an ORDER BY clause, then always use the merge
     ** algorithm. */
     return multiSelectByMerge(pParse, p, pDest);
-  }else if( !selectIsUnionAll(p) && !unionWithLimitOne(db,p) ){
+  }else if( !selectIsUnionAll(p) 
+         && !(unionWithLimitOne(db,p) && selectIsUnionAndUnionAll(p)) ){
     /* If the compound is EXCEPT, INTERSECT, or UNION (anything other than
     ** UNION ALL) then also always use the merge algorithm.  However, the
     ** multiSelectByMerge() routine requires that the compound have an
@@ -3168,8 +3246,10 @@ static int multiSelect(
     return multiSelectByMerge(pParse, p, pDest);
   }else{
     /* For a UNION ALL compound without ORDER BY, or for a UNION with a 
-    ** LIMIT of exactly 1 and no OFFSET and no ORDER BY, simply run the left
-    ** query, then run the right query */
+    ** LIMIT of exactly 1 and no OFFSET and no ORDER BY and with no
+    ** EXCEPT or INTERSECT operators to the left and with no UNION operators
+    ** to the left that are followed by UNION ALL, simply run the compound
+    ** to the left of p, then run p */
     int addr = 0;
     int nLimit = 0;  /* Initialize to suppress harmless compiler warning */
 
@@ -3311,9 +3391,7 @@ static int generateOutputSubroutine(
     */
     case SRT_Fifo:
     case SRT_DistFifo:
-#ifdef SQLITE_ENABLE_UPDATE_DELETE_LIMIT
     case SRT_Table:
-#endif
     case SRT_EphemTab: {
       int r1 = sqlite3GetTempReg(pParse);
       int r2 = sqlite3GetTempReg(pParse);
@@ -4040,14 +4118,30 @@ static Expr *substExpr(
           ExprSetProperty(pNew, EP_IntValue);
         }
 
-        /* Ensure that the expression now has an implicit collation sequence,
-        ** just as it did when it was a column of a view or sub-query. */
+        /* Add a soft-collate to the substituted expression if any of
+        ** the following are true:
+        **
+        **  a) The collation sequence is different following the substitution,
+        **
+        **  b) The top of the substituted expression is not TK_COLUMN or
+        **     TK_COLLATE. This means it does not have an implicit collation,
+        **     which it did when it was a column of a FROM clause sub-query,
+        **
+        **  c) The expression is a virtual column that might have a subtype,
+        **     and it is being used in a context where this matters. In
+        **     this case the soft-collate is not really about the collation
+        **     sequence - it is a signal to other code to clear the subtype. */
         {
           CollSeq *pNat = sqlite3ExprCollSeq(pSubst->pParse, pNew);
           CollSeq *pColl = sqlite3ExprCollSeq(pSubst->pParse,
                 pSubst->pCList->a[iColumn].pExpr
           );
-          if( pNat!=pColl || (pNew->op!=TK_COLUMN && pNew->op!=TK_COLLATE) ){
+          if( pNat!=pColl                                                /* a */
+           || (pNew->op!=TK_COLUMN && pNew->op!=TK_COLLATE)              /* b */
+           || (pNew->op==TK_COLUMN &&                                    /* c */
+               ExprHasProperty(pExpr, EP_SubtArg) &&
+               sqlite3ExprCanReturnSubtype(pSubst->pParse, pNew))
+          ){
             pNew = sqlite3ExprAddCollateString(pSubst->pParse, pNew,
                 (pColl ? pColl->zName : "BINARY")
             );
@@ -5283,6 +5377,49 @@ static int pushDownWindowCheck(Parse *pParse, Select *pSubq, Expr *pExpr){
 #endif /* !defined(SQLITE_OMIT_SUBQUERY) || !defined(SQLITE_OMIT_VIEW) */
 
 #if !defined(SQLITE_OMIT_SUBQUERY) || !defined(SQLITE_OMIT_VIEW)
+
+/*
+** pSrc is a subquery in the FROM clause that uses DISTINCT or a compound
+** operator other than UNION ALL.  Those operations discard rows that are
+** equal to another row, even though the rows may be distinguishable.
+** For example, 1 and 1.0 are equal but typeof() tells them apart.  Return
+** true if the WHERE clause term pWhere gives the same answer for every
+** member of a set of equal rows, and is therefore safe to push down into
+** the subquery.  Return false if it might not be.
+**
+** This is the same test as for moving a HAVING term to the WHERE clause,
+** with every column of the subquery playing the role of a GROUP BY term.
+** See sqlite3ExprIsConstantOrGroupBy().
+*/
+static int pushDownIsEqualityInvariant(
+  Parse *pParse,        /* Parse context */
+  Expr *pWhere,         /* Candidate term from the WHERE clause */
+  SrcItem *pSrc         /* The subquery into which pWhere may be pushed */
+){
+  sqlite3 *db = pParse->db;
+  ExprList *pList = 0;
+  Table *pTab = pSrc->pSTab;
+  int i;
+  int rc;
+  assert( pTab->nCol>0 );
+  for(i=0; i<pTab->nCol; i++){
+    Expr *pCol = sqlite3ExprAlloc(db, TK_COLUMN, 0, 0);
+    if( pCol==0 ) break;
+    pCol->iTable = pSrc->iCursor;
+    pCol->iColumn = (i16)i;
+    pCol->y.pTab = pTab;
+    pList = sqlite3ExprListAppend(pParse, pList, pCol);
+  }
+  assert( pList!=0 || db->mallocFailed );
+  if( db->mallocFailed ){
+    sqlite3ExprListDelete(db, pList);
+    return 0;
+  }
+  rc = sqlite3ExprIsConstantOrGroupBy(pParse, pWhere, pList);
+  sqlite3ExprListDelete(db, pList);
+  return rc;
+}
+
 /*
 ** Make copies of relevant WHERE clause terms of the outer query into
 ** the WHERE clause of subquery.  Example:
@@ -5362,8 +5499,12 @@ static int pushDownWindowCheck(Parse *pParse, Select *pSubq, Expr *pExpr){
 **       routine.)
 **
 **   (8) If the subquery is a compound that uses UNION, INTERSECT,
-**       or EXCEPT, then all of the result set columns for all arms of
-**       the compound must use the BINARY collating sequence.
+**       or EXCEPT, then:
+**
+**     (8a) all of the result set columns for all arms of the compound 
+**          must use the BINARY collating sequence.
+**
+**     (8b) the affinities of the result set of each subquery must match.
 **
 **   (9) All three of the following are true:
 **
@@ -5388,6 +5529,16 @@ static int pushDownWindowCheck(Parse *pParse, Select *pSubq, Expr *pExpr){
 **       case only comes up if SQLite is compiled using
 **       SQLITE_ALLOW_ROWID_IN_VIEW.
 **
+**  (13) If the subquery uses DISTINCT, or is a compound that uses UNION,
+**       INTERSECT, or EXCEPT, then the WHERE clause term may refer to the
+**       result columns of the subquery only as operands of comparison and
+**       logical operators.  Those operations discard rows that are equal
+**       but not identical, such as 1 and 1.0.  A term like typeof(x)='integer'
+**       can be true for one of two equal rows and false for the other, so
+**       applying it before the rows are discarded can change the result.
+**       For EXCEPT and INTERSECT it can even add or remove rows from the
+**       answer.  See pushDownIsEqualityInvariant().
+**
 ** Return 0 if no changes are made and non-zero if one or more WHERE clause
 ** terms are duplicated into the subquery.
 */
@@ -5401,6 +5552,7 @@ static int pushDownWhereTerms(
   Expr *pNew;
   SrcItem *pSrc;        /* The subquery FROM term into which WHERE is pushed */
   int nChng = 0;
+  int bCollapse = 0;    /* Subquery discards rows that are equal */
   pSrc = &pSrcList->a[iSrc];
   if( pWhere==0 ) return 0;
   if( pSubq->selFlags & (SF_Recursive|SF_MultiPart) ){
@@ -5415,16 +5567,20 @@ static int pushDownWhereTerms(
     int notUnionAll = 0;
     for(pSel=pSubq; pSel; pSel=pSel->pPrior){
       u8 op = pSel->op;
+      if( pSel->selFlags & SF_Distinct ) bCollapse = 1;
       assert( op==TK_ALL || op==TK_SELECT
            || op==TK_UNION || op==TK_INTERSECT || op==TK_EXCEPT );
       if( op!=TK_ALL && op!=TK_SELECT ){
         notUnionAll = 1;
+        bCollapse = 1;
       }
 #ifndef SQLITE_OMIT_WINDOWFUNC
       if( pSel->pWin ) return 0;    /* restriction (6b) */
 #endif
     }
     if( notUnionAll ){
+      if( compoundHasDifferentAffinities(pSubq) ) return 0;     /* (8b) */
+
       /* If any of the compound arms are connected using UNION, INTERSECT,
       ** or EXCEPT, then we must ensure that none of the columns use a
       ** non-BINARY collating sequence. */
@@ -5435,7 +5591,7 @@ static int pushDownWhereTerms(
         for(ii=0; ii<pList->nExpr; ii++){
           CollSeq *pColl = sqlite3ExprCollSeq(pParse, pList->a[ii].pExpr);
           if( !sqlite3IsBinary(pColl) ){
-            return 0;  /* Restriction (8) */
+            return 0;  /* Restriction (8a) */
           }
         }
       }
@@ -5444,6 +5600,7 @@ static int pushDownWhereTerms(
 #ifndef SQLITE_OMIT_WINDOWFUNC
     if( pSubq->pWin && pSubq->pWin->pPartition==0 ) return 0;
 #endif
+    if( pSubq->selFlags & SF_Distinct ) bCollapse = 1;
   }
 
 #ifdef SQLITE_DEBUG
@@ -5511,6 +5668,9 @@ static int pushDownWhereTerms(
 #endif
 
   if( sqlite3ExprIsSingleTableConstraint(pWhere, pSrcList, iSrc, 1) ){
+    if( bCollapse && !pushDownIsEqualityInvariant(pParse, pWhere, pSrc) ){
+      return nChng;  /* restriction (13) */
+    }
     nChng++;
     pSubq->selFlags |= SF_PushDown;
     while( pSubq ){
@@ -5796,6 +5956,7 @@ static int convertCompoundSelectToSubquery(Walker *pWalker, Select *p){
 
   if( p->pPrior==0 ) return WRC_Continue;
   if( p->pOrderBy==0 ) return WRC_Continue;
+  if( p->selFlags & SF_Recursive ) return WRC_Continue;
   for(pX=p; pX && (pX->op==TK_ALL || pX->op==TK_SELECT); pX=pX->pPrior){}
   if( pX==0 ) return WRC_Continue;
   a = p->pOrderBy->a;
@@ -5860,6 +6021,9 @@ static int cannotBeFunction(Parse *pParse, SrcItem *pFrom){
   }
   return 0;
 }
+
+/* Foward declaration */
+static int selectExpanderWalk(Walker*, Select*);
 
 #ifndef SQLITE_OMIT_CTE
 /*
@@ -5927,8 +6091,6 @@ With *sqlite3WithPush(Parse *pParse, With *pWith, u8 bFree){
   return pWith;
 }
 
-static int selectExpanderWalk(Walker*, Select*);
-
 /*
 ** This function checks to see if argument pFrom refers to a CTE declared by
 ** a WITH clause on the stack currently maintained by the parser (on the
@@ -5984,6 +6146,7 @@ static int resolveFromTermToCte(
     Select *pRecTerm;             /* Left-most recursive term */
     int bMayRecursive;            /* True if compound joined by UNION [ALL] */
     With *pSavedWith;             /* Initial value of pParse->pWith */
+    const char *zSavedAuthContext;  /* Initial value of zAuthContext */
     int iRecTab = -1;             /* Cursor for recursive table */
     CteUse *pCteUse;
 
@@ -6078,9 +6241,22 @@ static int resolveFromTermToCte(
     pCte->zCteErr = "circular reference: %s";
     pSavedWith = pParse->pWith;
     pParse->pWith = pWith;
+    zSavedAuthContext = pParse->zAuthContext;
+    pParse->zAuthContext = pFrom->zName;
     if( pSel->selFlags & SF_Recursive ){
       int rc;
       assert( pRecTerm!=0 );
+      if( OK_IF_ALWAYS_TRUE(pParse->hasCompound) ){
+        /* Convert compounds with COLLATE on ORDER BY into subqueries.  This
+        ** skips the recursive compound itself. See bug 2026-11-29T00:09:37Z */
+        int (*xSel)(Walker*,Select*) = pWalker->xSelectCallback;
+        void (*xSel2)(Walker*,Select*) = pWalker->xSelectCallback2;
+        pWalker->xSelectCallback = convertCompoundSelectToSubquery;
+        pWalker->xSelectCallback2 = 0;
+        sqlite3WalkSelect(pWalker, pSel);
+        pWalker->xSelectCallback = xSel;
+        pWalker->xSelectCallback2 = xSel2;
+      }
       assert( (pRecTerm->selFlags & SF_Recursive)==0 );
       assert( pRecTerm->pNext!=0 );
       assert( (pRecTerm->pNext->selFlags & SF_Recursive)!=0 );
@@ -6090,11 +6266,13 @@ static int resolveFromTermToCte(
       pRecTerm->pWith = 0;
       if( rc ){
         pParse->pWith = pSavedWith;
+        pParse->zAuthContext = zSavedAuthContext;
         return 2;
       }
     }else{
       if( selectExpanderWalk(pWalker, pSel) ){
         pParse->pWith = pSavedWith;
+        pParse->zAuthContext = zSavedAuthContext;
         return 2;
       }
     }
@@ -6112,6 +6290,7 @@ static int resolveFromTermToCte(
             pCte->zName, pEList->nExpr, pCte->pCols->nExpr
         );
         pParse->pWith = pSavedWith;
+        pParse->zAuthContext = zSavedAuthContext;
         return 2;
       }
       pEList = pCte->pCols;
@@ -6128,6 +6307,7 @@ static int resolveFromTermToCte(
     }
     pCte->zCteErr = 0;
     pParse->pWith = pSavedWith;
+    pParse->zAuthContext = zSavedAuthContext;
     return 1;  /* Success */
   }
   return 0;  /* No match */
@@ -6301,7 +6481,13 @@ static int selectExpander(Walker *pWalker, Select *p){
       /* A sub-query in the FROM clause of a SELECT */
       assert( pSel!=0 );
       assert( pFrom->pSTab==0 );
+      /* Count the nesting here too, as a chain of views can nest
+      ** subqueries more deeply than a single statement can. */
+      pParse->nNestSel++;
+      if( checkSubqueryNestingDepth(pParse) ) return WRC_Abort;
       if( sqlite3WalkSelect(pWalker, pSel) ) return WRC_Abort;
+      pParse->nNestSel--;
+      assert( pParse->nNestSel>=0 );
       if( sqlite3ExpandSubquery(pParse, pFrom) ) return WRC_Abort;
 #endif
 #ifndef SQLITE_OMIT_CTE
@@ -6329,6 +6515,7 @@ static int selectExpander(Walker *pWalker, Select *p){
       if( !IsOrdinaryTable(pTab) ){
         i16 nCol;
         u8 eCodeOrig = pWalker->eCode;
+        const char *zSavedAuthContext = pParse->zAuthContext;
         if( sqlite3ViewGetColumnNames(pParse, pTab) ) return WRC_Abort;
         assert( pFrom->fg.isSubquery==0 );
         if( IsView(pTab) ){
@@ -6357,7 +6544,9 @@ static int selectExpander(Walker *pWalker, Select *p){
         if( pFrom->fg.isSubquery ){
           bft hasCompound = pParse->hasCompound;
           pParse->hasCompound = 1;
+          pParse->zAuthContext = pTab->zName;
           selectExpanderWalk(pWalker, pFrom->u4.pSubq->pSelect);
+          pParse->zAuthContext = zSavedAuthContext;
           pParse->hasCompound = hasCompound;
         }
         pWalker->eCode = eCodeOrig;
@@ -6910,10 +7099,20 @@ static int aggregateIdxEprRefToColCallback(Walker *pWalker, Expr *pExpr){
   if( NEVER(pExpr->iAgg>=pAggInfo->nColumn) ) return WRC_Continue;
   assert( pExpr->iAgg>=0 );
   pCol = &pAggInfo->aCol[pExpr->iAgg];
+  if( pExpr->op==TK_COLLATE ){
+    /* Leave the COLLATE operator in place and convert its operand instead */
+    Expr *pOuter = pExpr;
+    pExpr = pExpr->pLeft;
+    pExpr->pAggInfo = pAggInfo;
+    pExpr->iAgg = pOuter->iAgg;
+    pOuter->pAggInfo = 0;
+    if( pCol->pCExpr==pOuter ) pCol->pCExpr = pExpr;
+  }
+  pExpr->affExpr = sqlite3ExprAffinity(pExpr);
   pExpr->op = TK_AGG_COLUMN;
   pExpr->iTable = pCol->iTable;
   pExpr->iColumn = pCol->iColumn;
-  ExprClearProperty(pExpr, EP_Skip|EP_Collate|EP_Unlikely);
+  ExprClearProperty(pExpr, EP_Skip|EP_Unlikely);
   return WRC_Prune;
 }
 
@@ -7435,6 +7634,7 @@ static void agginfoFree(sqlite3 *db, void *pArg){
 **   *  The outer query is a simple count(*) with no WHERE clause or other
 **      extraneous syntax.
 **   *  None of the subqueries are DISTINCT (forumpost/a860f5fb2e 2025-03-10)
+**   *  None of the subqueries use window functions
 **
 ** Return TRUE if the optimization is undertaken.
 */
@@ -7468,6 +7668,9 @@ static int countOfViewOptimization(Parse *pParse, Select *p){
     if( pSub->op!=TK_ALL && pSub->pPrior ) return 0;  /* Must be UNION ALL */
     if( pSub->pWhere ) return 0;                      /* No WHERE clause */
     if( pSub->pLimit ) return 0;                      /* No LIMIT clause */
+#ifndef SQLITE_OMIT_WINDOWFUNC
+    if( pSub->pWin ) return 0;                        /* No window functions */
+#endif
     if( pSub->selFlags & (SF_Aggregate|SF_Distinct) ){
        testcase( pSub->selFlags & SF_Aggregate );
        testcase( pSub->selFlags & SF_Distinct );
@@ -7855,6 +8058,24 @@ void sqlite3SelectCheckOnClauses(Parse *pParse, Select *pSelect){
 }
 
 /*
+** Omit the ORDER BY clause of SELECT statement p because it cannot affect
+** the result.  The ORDER BY expressions are not freed until the Parse
+** object is cleaned up, because an outer query might have an AggInfo that
+** points into them.  Remove any window functions in the ORDER BY from
+** p->pWin, so that sqlite3WindowRewrite() does not modify them.
+*/
+static void selectOmitOrderBy(Parse *pParse, Select *p){
+  ExprList *pOrderBy = p->pOrderBy;
+  int i;
+  assert( pOrderBy!=0 );
+  for(i=0; i<pOrderBy->nExpr; i++){
+    sqlite3WindowRemoveExprFromSelect(p, pOrderBy->a[i].pExpr);
+  }
+  sqlite3ParserAddCleanup(pParse, sqlite3ExprListDeleteGeneric, pOrderBy);
+  p->pOrderBy = 0;
+}
+
+/*
 ** If p2 exists and p1 and p2 have the same number of terms, then change
 ** every term of p1 to have the same sort order as p2 and return true.
 **
@@ -7973,7 +8194,7 @@ int sqlite3Select(
   assert( p->pOrderBy==0 || pDest->eDest!=SRT_DistQueue );
   assert( p->pOrderBy==0 || pDest->eDest!=SRT_Queue );
   if( IgnorableDistinct(pDest) ){
-    assert(pDest->eDest==SRT_Exists     || pDest->eDest==SRT_Discard ||
+    assert(pDest->eDest==SRT_Exists     ||
            pDest->eDest==SRT_DistQueue  || pDest->eDest==SRT_DistFifo );
     /* All of these destinations are also able to ignore the ORDER BY clause */
     if( p->pOrderBy ){
@@ -7983,10 +8204,8 @@ int sqlite3Select(
         sqlite3TreeViewExprList(0, p->pOrderBy, 0, "ORDERBY");
       }
 #endif   
-      sqlite3ParserAddCleanup(pParse, sqlite3ExprListDeleteGeneric,
-                              p->pOrderBy);
+      selectOmitOrderBy(pParse, p);
       testcase( pParse->earlyCleanup );
-      p->pOrderBy = 0;
     }
     /* Do not ignore DISTINCT for an EXISTS subquery with an OFFSET clause.
     ** In this case the OFFSET must be applied after duplicates are discarded,
@@ -8194,9 +8413,7 @@ int sqlite3Select(
     ){
       TREETRACE(0x800,pParse,p,
                 ("omit superfluous ORDER BY on %r FROM-clause subquery\n",i+1));
-      sqlite3ParserAddCleanup(pParse, sqlite3ExprListDeleteGeneric,
-                              pSub->pOrderBy);
-      pSub->pOrderBy = 0;
+      selectOmitOrderBy(pParse, pSub);
     }
 
     /* If the outer query contains a "complex" result set (that is,
@@ -8285,7 +8502,7 @@ int sqlite3Select(
   }
 
   /* tag-select-0350 */
-  if( OptimizationEnabled(db, SQLITE_QueryFlattener|SQLITE_CountOfView)
+  if( OptimizationEnabled2(db, SQLITE_QueryFlattener, SQLITE_CountOfView)
    && countOfViewOptimization(pParse, p)
   ){
     if( db->mallocFailed ) goto select_end;

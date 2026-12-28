@@ -166,6 +166,11 @@ static int invalidateTempStorage(Parse *pParse){
         "from within a transaction");
       return SQLITE_ERROR;
     }
+    if( sqlite3BtreeIsInBackup(db->aDb[1].pBt) ){
+      sqlite3ErrorMsg(pParse, "temporary storage cannot be changed "
+        "while a backup is running");
+      return SQLITE_ERROR;
+    }
     sqlite3BtreeClose(db->aDb[1].pBt);
     db->aDb[1].pBt = 0;
     sqlite3ResetAllSchemasOfConnection(db);
@@ -514,7 +519,7 @@ void sqlite3Pragma(
       sqlite3ErrorMsg(pParse, "%s", aFcntl[0]);
       sqlite3_free(aFcntl[0]);
     }
-    pParse->nErr++;
+    sqlite3ParseErrorIncr(pParse);
     pParse->rc = rc;
     goto pragma_out;
   }
@@ -679,7 +684,7 @@ void sqlite3Pragma(
     }else{
       if( zRight && sqlite3DecOrHexToI64(zRight,&x)==0 ){
         if( x<0 ) x = 0;
-        else if( x>0xfffffffe ) x = 0xfffffffe;
+        else if( x>SQLITE_MAX_PGNO ) x = SQLITE_MAX_PGNO;
       }else{
         x = 0;
       }
@@ -981,7 +986,7 @@ void sqlite3Pragma(
     if( rc==SQLITE_OK ){
       returnSingleInt(v, sz);
     }else if( rc!=SQLITE_NOTFOUND ){
-      pParse->nErr++;
+      sqlite3ParseErrorIncr(pParse);
       pParse->rc = rc;
     }
     break;
@@ -1835,6 +1840,7 @@ void sqlite3Pragma(
 
       /* Make sure all the indices are constructed correctly.
       */
+      cnt = pObjTab ? 1 : 0;
       for(x=sqliteHashFirst(pTbls); x; x=sqliteHashNext(x)){
         Table *pTab = sqliteHashData(x);
         Index *pIdx, *pPk;
@@ -1845,10 +1851,21 @@ void sqlite3Pragma(
         int bStrict;            /* True for a STRICT table */
         int r2;                 /* Previous key for WITHOUT ROWID tables */
         int mxCol;              /* Maximum non-virtual column number */
+        int regIdxCnt;          /* reg[regIdxCnt+j] is the size of index j */
+        int nPartIdx = 0;       /* Number of partial indexes */
+        int regPartCnt = 0;     /* Row counts for the partial indexes */
+        int iPart;              /* Loop counter over partial indexes */
 
         if( tableSkipIntegrityCheck(pTab,pObjTab) ) continue;
+        /* Count the indexes the same way as for aRoot[] above */
+        if( HasRowid(pTab) ) cnt++;
+        regIdxCnt = 8+cnt;
+        for(pIdx=pTab->pIndex; pIdx; pIdx=pIdx->pNext){
+          cnt++;
+          if( pIdx->pPartIdxWhere ) nPartIdx++;
+        }
         if( !IsOrdinaryTable(pTab) ) continue;
-        if( isQuick || HasRowid(pTab) ){
+        if( HasRowid(pTab) ){
           pPk = 0;
           r2 = 0;
         }else{
@@ -1862,6 +1879,15 @@ void sqlite3Pragma(
         */
         sqlite3VdbeAddOp2(v, OP_Integer, 0, 7);
         assert( sqlite3NoTempsInRange(pParse,1,7) );
+        if( !isQuick && nPartIdx>0 ){
+          /* Count the rows that satisfy the WHERE clause of each partial
+          ** index.  After the loop, compare each count with the number of
+          ** entries in that index. */
+          regPartCnt = sqlite3GetTempRange(pParse, nPartIdx);
+          for(iPart=0; iPart<nPartIdx; iPart++){
+            sqlite3VdbeAddOp2(v, OP_Integer, 0, regPartCnt+iPart);
+          }
+        }
         sqlite3VdbeAddOp2(v, OP_Rewind, iDataCur, 0); VdbeCoverage(v);
         loopTop = sqlite3VdbeAddOp2(v, OP_AddImm, 7, 1);
 
@@ -1883,24 +1909,22 @@ void sqlite3Pragma(
         sqlite3VdbeAddOp3(v, OP_Column, iDataCur, mxCol, 3);
         sqlite3VdbeTypeofColumn(v, 3);
 
-        if( !isQuick ){
-          if( pPk ){
-            /* Verify WITHOUT ROWID keys are in ascending order */
-            int a1;
-            char *zErr;
-            a1 = sqlite3VdbeAddOp4Int(v, OP_IdxGT, iDataCur, 0,r2,pPk->nKeyCol);
-            VdbeCoverage(v);
-            sqlite3VdbeAddOp1(v, OP_IsNull, r2); VdbeCoverage(v);
-            zErr = sqlite3MPrintf(db,
-                   "row not in PRIMARY KEY order for %s",
-                    pTab->zName);
-            sqlite3VdbeAddOp4(v, OP_String8, 0, 3, 0, zErr, P4_DYNAMIC);
-            integrityCheckResultRow(v, iDataCur, mxCol);
-            sqlite3VdbeJumpHere(v, a1);
-            sqlite3VdbeJumpHere(v, a1+1);
-            for(j=0; j<pPk->nKeyCol; j++){
-              sqlite3ExprCodeLoadIndexColumn(pParse, pPk, iDataCur, j, r2+j);
-            }
+        if( pPk ){
+          /* Verify WITHOUT ROWID keys are in ascending order */
+          int a1;
+          char *zErr;
+          a1 = sqlite3VdbeAddOp4Int(v, OP_IdxGT, iDataCur, 0,r2,pPk->nKeyCol);
+          VdbeCoverage(v);
+          sqlite3VdbeAddOp1(v, OP_IsNull, r2); VdbeCoverage(v);
+          zErr = sqlite3MPrintf(db,
+                 "row not in PRIMARY KEY order for %s",
+                  pTab->zName);
+          sqlite3VdbeAddOp4(v, OP_String8, 0, 3, 0, zErr, P4_DYNAMIC);
+          integrityCheckResultRow(v, iDataCur, mxCol);
+          sqlite3VdbeJumpHere(v, a1);
+          sqlite3VdbeJumpHere(v, a1+1);
+          for(j=0; j<pPk->nKeyCol; j++){
+            sqlite3ExprCodeLoadIndexColumn(pParse, pPk, iDataCur, j, r2+j);
           }
         }
         /* Verify datatypes for all columns:
@@ -2061,6 +2085,7 @@ void sqlite3Pragma(
         }
         if( !isQuick ){ /* Omit the remaining tests for quick_check */
           /* Validate index entries for the current row */
+          iPart = 0;
           for(j=0, pIdx=pTab->pIndex; pIdx; pIdx=pIdx->pNext, j++){
             int jmp2, jmp3, jmp4, jmp5, label6;
             int kk;
@@ -2069,6 +2094,11 @@ void sqlite3Pragma(
             r1 = sqlite3GenerateIndexKey(pParse, pIdx, iDataCur, 0, 0, &jmp3,
                                          pPrior, r1);
             pPrior = pIdx;
+            if( pIdx->pPartIdxWhere ){
+              /* Count this row for the partial index */
+              sqlite3VdbeAddOp2(v, OP_AddImm, regPartCnt+iPart, 1);
+              iPart++;
+            }
             /* Verify that an index entry exists for the current table row */
             sqlite3VdbeAddOp4Int(v, OP_Found, iIdxCur+j, ckUniq, r1,
                                         pIdx->nColumn); VdbeCoverage(v);
@@ -2157,8 +2187,27 @@ void sqlite3Pragma(
         }
         sqlite3VdbeAddOp2(v, OP_Next, iDataCur, loopTop); VdbeCoverage(v);
         sqlite3VdbeJumpHere(v, loopTop-1);
-        if( pPk ){
+        if( regPartCnt ){
+          /* Report any partial index whose size differs from its row count.
+          ** The per-row checks above find missing entries, so this finds
+          ** the surplus ones. */
           assert( !isQuick );
+          sqlite3VdbeLoadString(v, 2, "wrong # of entries in index ");
+          for(j=0, iPart=0, pIdx=pTab->pIndex; pIdx; pIdx=pIdx->pNext, j++){
+            if( pIdx->pPartIdxWhere==0 ) continue;
+            addr = sqlite3VdbeAddOp3(v, OP_Eq, regPartCnt+iPart, 0,
+                                     regIdxCnt+j);
+            VdbeCoverageNeverNull(v);
+            sqlite3VdbeLoadString(v, 4, pIdx->zName);
+            sqlite3VdbeAddOp3(v, OP_Concat, 4, 2, 3);
+            integrityCheckResultRow(v, 0, -1);
+            sqlite3VdbeJumpHere(v, addr);
+            iPart++;
+          }
+          assert( iPart==nPartIdx );
+          sqlite3ReleaseTempRange(pParse, regPartCnt, nPartIdx);
+        }
+        if( pPk ){
           sqlite3ReleaseTempRange(pParse, r2, pPk->nKeyCol);
         }
       }
@@ -2169,6 +2218,7 @@ void sqlite3Pragma(
       */
       for(x=sqliteHashFirst(pTbls); x; x=sqliteHashNext(x)){
         Table *pTab = sqliteHashData(x);
+        VTable *pVTable;
         sqlite3_vtab *pVTab;
         int a1;
         if( tableSkipIntegrityCheck(pTab,pObjTab) ) continue;
@@ -2179,8 +2229,9 @@ void sqlite3Pragma(
           if( sqlite3HashFind(&db->aModule, zMod)==0 ) continue;
         }
         sqlite3ViewGetColumnNames(pParse, pTab);
-        if( pTab->u.vtab.p==0 ) continue;
-        pVTab = pTab->u.vtab.p->pVtab;
+        pVTable = sqlite3GetVTable(db, pTab);
+        if( pVTable==0 ) continue;
+        pVTab = pVTable->pVtab;
         if( NEVER(pVTab==0) ) continue;
         if( NEVER(pVTab->pModule==0) ) continue;
         if( pVTab->pModule->iVersion<4 ) continue;
@@ -2272,8 +2323,10 @@ void sqlite3Pragma(
       ** initialized. If the main database exists, the new sqlite.enc value
       ** will be overwritten when the schema is next loaded. If it does not
       ** already exists, it will be created to use the new encoding value.
+      ** Do not change the encoding while any statement is running, as
+      ** a running statement might be holding text in the old encoding.
       */
-      if( (db->mDbFlags & DBFLAG_EncodingFixed)==0 ){
+      if( (db->mDbFlags & DBFLAG_EncodingFixed)==0 && db->nVdbeActive==0 ){
         for(pEnc=&encnames[0]; pEnc->zName; pEnc++){
           if( 0==sqlite3StrICmp(zRight, pEnc->zName) ){
             u8 enc = pEnc->enc ? pEnc->enc : SQLITE_UTF16NATIVE;

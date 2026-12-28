@@ -16,9 +16,6 @@
 #include "sqliteInt.h"
 #include <stdlib.h>
 #include <assert.h>
-#ifndef SQLITE_OMIT_FLOATING_POINT
-#include <math.h>
-#endif
 #include "vdbeInt.h"
 
 /*
@@ -342,6 +339,45 @@ static SQLITE_INLINE int containsNulOrNonAscii(u64 word){
 }
 
 /*
+** Advance z over as many as n characters of UTF-8 text and return the
+** result.  Stop early at a NUL.  zEnd is one byte past the end of the
+** text.
+*/
+static SQLITE_INLINE const unsigned char *substrSkipChars(
+  const unsigned char *z,       /* Start of the text */
+  const unsigned char *zEnd,    /* One byte past the end of the text */
+  i64 n                         /* Number of characters to skip */
+){
+  if( n>0 && zEnd-z>=8 ){
+    /* In the common case where the string is mostly ASCII, skip 8 bytes
+    ** at a time using the containsNulOrNonAscii() trick.  Odd characters
+    ** that don't fit into a group of 8, or that contain multi-byte characters,
+    ** are handled in the one-by-one loop further below */
+    const unsigned char *zLast = zEnd - 8;  /* Last start for a full word */
+    do{
+      u64 word;
+      memcpy(&word, z, sizeof(word));
+      /* Handle NUL and multi-byte UTF-8 with the loop below. */
+      if( containsNulOrNonAscii(word) ) break;
+      if( n<=8 ) return z + n;
+      z += 8;
+      n -= 8;
+    }while( z<=zLast );
+  }
+  for( ; n>0; n--){
+                  /*  vvvvvv----  See tag-20260418-01 */
+    if( (u8)(z[0]-1)<(0x80-1) ){
+      z++;
+    }else if( z[0]==0 ){
+      break;
+    }else{
+      do{ z++; }while( (z[0]&0xc0)==0x80 );
+    }
+  }
+  return z;
+}
+
+/*
 ** Implementation of the substr() function.
 **
 ** substr(x,p1,p2)  returns p2 characters of x[] beginning with p1.
@@ -431,40 +467,9 @@ static void substrFunc(
   }
   assert( p1>=0 && p2>=0 );
   if( p0type!=SQLITE_BLOB ){
-    if( p1>=8 ){
-      /* Skip 8 characters at a time while all 8 bytes are in 0x01..0x7f */
-      const unsigned char *zEnd = z + sqlite3_value_bytes(argv[0]);
-      while( p1>=8 && zEnd-z>=8 ){
-        u64 word;
-        memcpy(&word, z, sizeof(word));
-        /* Handle NUL and UTF-8 with the scalar loop below. */
-        if( containsNulOrNonAscii(word) ){
-          break;
-        }
-        z += 8;
-        p1 -= 8;
-      }
-    }
-    for( ; p1>0; p1--){
-                    /*  vvvvvv----  See tag-20260418-01 */
-      if( (u8)(z[0]-1)<(0x80-1) ){
-        z++;
-      }else if( z[0]==0 ){
-        break;
-      }else{
-        do{ z++; }while( (z[0]&0xc0)==0x80 );
-      }
-    }
-    for(z2=z; p2>0; p2--){
-                     /*  vvvvvv----  See tag-20260418-01 */
-      if( (u8)(z2[0]-1)<(0x80-1) ){
-        z2++;
-      }else if( z2[0]==0 ){
-        break;
-      }else{
-        do{ z2++; }while( (z2[0]&0xc0)==0x80 );
-      }
-    }
+    const unsigned char *zEnd = z + sqlite3_value_bytes(argv[0]);
+    z = substrSkipChars(z, zEnd, p1);
+    z2 = substrSkipChars(z, zEnd, p2);
     sqlite3_result_text64(context, (char*)z, z2-z, SQLITE_TRANSIENT,
                           SQLITE_UTF8);
   }else{
@@ -501,6 +506,15 @@ static void roundFunc(sqlite3_context *context, int argc, sqlite3_value **argv){
   */
   if( r<-4503599627370496.0 || r>+4503599627370496.0 ){
     /* The value has no fractional part so there is nothing to round */
+  }else if( n==0 ){
+    i64 i = (i64)r;
+    double f = r - (double)i;
+    if( f>=0.5 ){
+      i++;
+    }else if( f<=-0.5 ){
+      i--;
+    }
+    r = (double)i;
   }else{
     zBuf = sqlite3_mprintf("%#!.*f",(int)n,r);
     if( zBuf==0 ){
@@ -996,7 +1010,7 @@ static void likeFunc(
     */
     const unsigned char *zEsc = sqlite3_value_text(argv[2]);
     if( zEsc==0 ) return;
-    if( sqlite3Utf8CharLen((char*)zEsc, -1)!=1 ){
+    if( sqlite3Utf8CharLen((char*)zEsc)!=1 ){
       sqlite3_result_error(context,
           "ESCAPE expression must be a single character", -1);
       return;
@@ -1715,12 +1729,30 @@ static void concatFuncCore(
 ){
   i64 j, n = 0;
   int i;
+  int nNotNull = 0;   /* Number of NOT NULL arguments */
   int bNotNull = 0;   /* True after at least NOT NULL argument seen */
   char *z;
+  sqlite3 *db = sqlite3_context_db_handle(context);
   for(i=0; i<argc; i++){
-    n += sqlite3_value_bytes(argv[i]);
+    if( sqlite3_value_type(argv[i])!=SQLITE_NULL ){
+      /* Convert to text before measuring, as the length of a BLOB can
+      ** change when it is converted from UTF-16. */
+      if( sqlite3_value_text(argv[i])==0 ){
+        sqlite3_result_error_nomem(context);
+        return;
+      }
+      n += sqlite3_value_bytes(argv[i]);
+      nNotNull++;
+    }
   }
-  n += (argc-1)*(i64)nSep;
+  if( nNotNull>1 ) n += (nNotNull-1)*(i64)nSep;
+  /* Check the length before allocating, as replace() does. */
+  testcase( n==db->aLimit[SQLITE_LIMIT_LENGTH] );
+  testcase( n==db->aLimit[SQLITE_LIMIT_LENGTH]+1 );
+  if( n>db->aLimit[SQLITE_LIMIT_LENGTH] ){
+    sqlite3_result_error_toobig(context);
+    return;
+  }
   z = sqlite3_malloc64(n+1);
   if( z==0 ){
     sqlite3_result_error_nomem(context);
@@ -1729,9 +1761,9 @@ static void concatFuncCore(
   j = 0;
   for(i=0; i<argc; i++){
     if( sqlite3_value_type(argv[i])!=SQLITE_NULL ){
-      int k = sqlite3_value_bytes(argv[i]);
       const char *v = (const char*)sqlite3_value_text(argv[i]);
-      if( v!=0 ){
+      int k = sqlite3_value_bytes(argv[i]);
+      if( ALWAYS(v!=0) ){
         if( bNotNull && nSep>0 ){
           memcpy(&z[j], zSep, nSep);
           j += nSep;
@@ -1771,8 +1803,8 @@ static void concatwsFunc(
   int argc,
   sqlite3_value **argv
 ){
-  int nSep = sqlite3_value_bytes(argv[0]);
   const char *zSep = (const char*)sqlite3_value_text(argv[0]);
+  int nSep = sqlite3_value_bytes(argv[0]);
   if( zSep==0 ) return;
   concatFuncCore(context, argc-1, argv+1, nSep, zSep);
 }
@@ -1915,10 +1947,10 @@ typedef struct SumCtx SumCtx;
 struct SumCtx {
   double rSum;      /* Running sum as as a double */
   double rErr;      /* Error term for Kahan-Babushka-Neumaier summation */
-  i64 iSum;         /* Running sum as a signed integer */
-  i64 cnt;          /* Number of elements summed */
-  u8 approx;        /* True if any non-integer value was input to the sum */
-  u8 ovrfl;         /* Integer overflow seen */
+  i64 iLo;          /* Sum of integer inputs is iHi*2^64 + iLo */
+  i64 iHi;          /* Net number of times iLo has overflowed */
+  i64 nAll;         /* Number of elements summed */
+  i64 nNonInt;      /* Number of non-integer values in the sum */
 };
 
 /*
@@ -1976,14 +2008,93 @@ static void kahanBabuskaNeumaierInit(
 }
 
 /*
+** The exact sum of all integer inputs is iHi*2^64 + iLo, where iLo is
+** a signed 64-bit integer.  This sum cannot overflow because there are
+** fewer than 2^31 inputs.  These routines add iVal to that sum and
+** subtract iVal from it.  The fast path is an ordinary 64-bit add.
+*/
+static void sumAddInt128(SumCtx *p, i64 iVal){
+  i64 x = p->iLo;
+  if( sqlite3AddInt64(&x, iVal) ){
+    x = (i64)((u64)p->iLo + (u64)iVal);
+    p->iHi += iVal>0 ? 1 : -1;
+  }
+  p->iLo = x;
+}
+#ifndef SQLITE_OMIT_WINDOWFUNC
+static void sumSubInt128(SumCtx *p, i64 iVal){
+  i64 x = p->iLo;
+  if( sqlite3SubInt64(&x, iVal) ){
+    x = (i64)((u64)p->iLo - (u64)iVal);
+    p->iHi -= iVal>0 ? 1 : -1;
+  }
+  p->iLo = x;
+}
+#endif
+
+/*
+** Return the double that is nearest to the sum of integer inputs, for
+** the case where that sum does not fit in an i64.  Convert the sum to
+** a 128-bit two's-complement value and take its magnitude.  Then shift
+** the magnitude right until it fits in a u64, keeping any bits shifted
+** out as a sticky low-order bit, so that the conversion to double
+** rounds correctly.
+*/
+static double sumInt128ToDouble(SumCtx *p){
+  u64 h = (u64)p->iHi - (p->iLo<0);
+  u64 l = (u64)p->iLo;
+  int neg = (i64)h<0;
+  double r;
+  if( neg ){
+    l = ~l + 1;
+    h = ~h + (l==0);
+  }
+  r = 1.0;
+  while( h ){
+    l = (l>>1) | (h<<63) | (l&1);
+    h >>= 1;
+    r *= 2.0;
+  }
+  r *= (double)l;
+  return neg ? -r : r;
+}
+
+/*
+** Initialize the Kahan-Babuska-Neumaier sum from the sum of integer
+** inputs.  This happens when the first non-integer value is added.
+*/
+static void sumInitApprox(SumCtx *p){
+  kahanBabuskaNeumaierInit(p, p->iLo);
+  if( p->iHi ){
+    kahanBabuskaNeumaierStep(p, (double)p->iHi * 18446744073709551616.0);
+  }
+}
+
+/*
+** Return the sum of all inputs as a double.
+*/
+static double sumAsDouble(SumCtx *p){
+  double r;
+  if( p->nNonInt ){
+    r = p->rSum;
+    if( !sqlite3IsOverflow(p->rErr) ) r += p->rErr;
+  }else if( p->iHi==0 ){
+    r = (double)p->iLo;
+  }else{
+    r = sumInt128ToDouble(p);
+  }
+  return r;
+}
+
+/*
 ** Routines used to compute the sum, average, and total.
 **
 ** The SUM() function follows the (broken) SQL standard which means
 ** that it returns NULL if it sums over no inputs.  TOTAL returns
 ** 0.0 in that case.  In addition, TOTAL always returns a float where
-** SUM might return an integer if it never encounters a floating point
-** value.  TOTAL never fails, but SUM might throw an exception if
-** it overflows an integer.
+** SUM might return an integer if all inputs are integers.  If all
+** inputs are integers but the sum does not fit in a 64-bit signed
+** integer, then SUM returns the nearest floating point value.
 */
 static void sumStep(sqlite3_context *context, int argc, sqlite3_value **argv){
   SumCtx *p;
@@ -1993,30 +2104,15 @@ static void sumStep(sqlite3_context *context, int argc, sqlite3_value **argv){
   p = sqlite3_aggregate_context(context, sizeof(*p));
   type = sqlite3_value_numeric_type(argv[0]);
   if( p && type!=SQLITE_NULL ){
-    p->cnt++;
-    if( p->approx==0 ){
-      if( type!=SQLITE_INTEGER ){
-        kahanBabuskaNeumaierInit(p, p->iSum);
-        p->approx = 1;
-        kahanBabuskaNeumaierStep(p, sqlite3_value_double(argv[0]));
-      }else{
-        i64 x = p->iSum;
-        if( sqlite3AddInt64(&x, sqlite3_value_int64(argv[0]))==0 ){
-          p->iSum = x;
-        }else{
-          p->ovrfl = 1;
-          kahanBabuskaNeumaierInit(p, p->iSum);
-          p->approx = 1;
-          kahanBabuskaNeumaierStepInt64(p, sqlite3_value_int64(argv[0]));
-        }
-      }
+    p->nAll++;
+    if( type==SQLITE_INTEGER ){
+      i64 iVal = sqlite3_value_int64(argv[0]);
+      sumAddInt128(p, iVal);
+      if( p->nNonInt ) kahanBabuskaNeumaierStepInt64(p, iVal);
     }else{
-      if( type==SQLITE_INTEGER ){
-        kahanBabuskaNeumaierStepInt64(p, sqlite3_value_int64(argv[0]));
-      }else{
-        p->ovrfl = 0;
-        kahanBabuskaNeumaierStep(p, sqlite3_value_double(argv[0]));
-      }
+      if( p->nNonInt==0 ) sumInitApprox(p);
+      p->nNonInt++;
+      kahanBabuskaNeumaierStep(p, sqlite3_value_double(argv[0]));
     }
   }
 }
@@ -2031,27 +2127,24 @@ static void sumInverse(sqlite3_context *context, int argc, sqlite3_value**argv){
   /* p is always non-NULL because sumStep() will have been called first
   ** to initialize it */
   if( ALWAYS(p) && type!=SQLITE_NULL ){
-    assert( p->cnt>0 );
-    p->cnt--;
-    if( !p->approx ){
-      i64 x = p->iSum;
-      if( sqlite3SubInt64(&x, sqlite3_value_int64(argv[0]))==0 ){
-        p->iSum = x;
-        return;
-      }
-      p->ovrfl = 1;
-      p->approx = 1;
-      kahanBabuskaNeumaierInit(p, p->iSum);
-    }
+    assert( p->nAll>0 );
+    p->nAll--;
     if( type==SQLITE_INTEGER ){
       i64 iVal = sqlite3_value_int64(argv[0]);
-      if( iVal!=SMALLEST_INT64 ){
-        kahanBabuskaNeumaierStepInt64(p, -iVal);
-      }else{
-        kahanBabuskaNeumaierStepInt64(p, LARGEST_INT64);
-        kahanBabuskaNeumaierStepInt64(p, 1);
-      }       
+      sumSubInt128(p, iVal);
+      if( p->nNonInt ){
+        if( iVal!=SMALLEST_INT64 ){
+          kahanBabuskaNeumaierStepInt64(p, -iVal);
+        }else{
+          kahanBabuskaNeumaierStepInt64(p, LARGEST_INT64);
+          kahanBabuskaNeumaierStepInt64(p, 1);
+        }
+      }
     }else{
+      /* Once the last non-integer value is removed, the result comes
+      ** from the exact integer sum again. */
+      assert( p->nNonInt>0 );
+      p->nNonInt--;
       kahanBabuskaNeumaierStep(p, -sqlite3_value_double(argv[0]));
     }
   }
@@ -2062,46 +2155,26 @@ static void sumInverse(sqlite3_context *context, int argc, sqlite3_value**argv){
 static void sumFinalize(sqlite3_context *context){
   SumCtx *p;
   p = sqlite3_aggregate_context(context, 0);
-  if( p && p->cnt>0 ){
-    if( p->approx ){
-      if( p->ovrfl ){
-        sqlite3_result_error(context,"integer overflow",-1);
-      }else if( !sqlite3IsOverflow(p->rErr) ){
-        sqlite3_result_double(context, p->rSum+p->rErr);
-      }else{
-        sqlite3_result_double(context, p->rSum);
-      }
+  if( p && p->nAll>0 ){
+    if( p->nNonInt==0 && p->iHi==0 ){
+      sqlite3_result_int64(context, p->iLo);
     }else{
-      sqlite3_result_int64(context, p->iSum);
+      sqlite3_result_double(context, sumAsDouble(p));
     }
   }
 }
 static void avgFinalize(sqlite3_context *context){
   SumCtx *p;
   p = sqlite3_aggregate_context(context, 0);
-  if( p && p->cnt>0 ){
-    double r;
-    if( p->approx ){
-      r = p->rSum;
-      if( !sqlite3IsOverflow(p->rErr) ) r += p->rErr;
-    }else{
-      r = (double)(p->iSum);
-    }
-    sqlite3_result_double(context, r/(double)p->cnt);
+  if( p && p->nAll>0 ){
+    sqlite3_result_double(context, sumAsDouble(p)/(double)p->nAll);
   }
 }
 static void totalFinalize(sqlite3_context *context){
   SumCtx *p;
   double r = 0.0;
   p = sqlite3_aggregate_context(context, 0);
-  if( p ){
-    if( p->approx ){
-      r = p->rSum;
-      if( !sqlite3IsOverflow(p->rErr) ) r += p->rErr;
-    }else{
-      r = (double)(p->iSum);
-    }
-  }
+  if( p ) r = sumAsDouble(p);
   sqlite3_result_double(context, r);
 }
 
@@ -2706,8 +2779,8 @@ static void signFunc(
 **
 **   (2)  If the P argument to percentile(Y,P) is not the same for every
 **        row in the aggregate then an error is thrown.  The word "same"
-**        in the previous sentence means that the value differ by less
-**        than 0.001.
+**        in the previous sentence means that the value differ by
+**        0.00001 or less.
 **
 **   (3)  If the P argument to percentile(Y,P) evaluates to anything other
 **        than a number in the range of 0.0 to 100.0 inclusive then an
@@ -2828,11 +2901,11 @@ static int percentIsInfinity(double r){
 }
 
 /*
-** Return TRUE if two doubles differ by 0.001 or less.
+** Return TRUE if two doubles differ by 0.00001 or less.
 */
 static int percentSameValue(double a, double b){
   a -= b;
-  return a>=-0.001 && a<=0.001;
+  return a>=-0.00001 && a<=0.00001;
 }
 
 /*
@@ -3153,7 +3226,6 @@ static void percentCompute(sqlite3_context *pCtx, int bIsFinal){
   Percentile *p;
   int settings = SQLITE_PTR_TO_INT(sqlite3_user_data(pCtx))&1; /* Discrete? */
   unsigned i1, i2;
-  double v1, v2;
   double ix, vx;
   p = (Percentile*)sqlite3_aggregate_context(pCtx, 0);
   if( p==0 ) return;
@@ -3173,10 +3245,13 @@ static void percentCompute(sqlite3_context *pCtx, int bIsFinal){
     if( settings & 1 ){
       vx = p->a[i1];
     }else{
-      i2 = ix==(double)i1 || i1==p->nUsed-1 ? i1 : i1+1;
-      v1 = p->a[i1];
-      v2 = p->a[i2];
-      vx = v1 + (v2-v1)*(ix-i1);
+      i2 = (ix==(double)i1 || i1==p->nUsed-1) ? i1 : i1+1;
+      if( i1==i2 ){
+        vx = p->a[i1];
+      }else{
+        double f = ix - (double)i1;
+        vx = (1.0-f)*p->a[i1] + f*p->a[i2];
+      }
     }
     sqlite3_result_double(pCtx, vx);
   }
@@ -3202,6 +3277,9 @@ static void percentValue(sqlite3_context *pCtx){
 **
 ** Return JSON text that describes low-level debug/diagnostic information
 ** about the sqlite3_file object associated with SCHEMA.
+**
+** THIS FUNCTION IS UNDOCUMENTED AND UNTESTED.  It might be removed at
+** any moment.  Do not use in production.  Debugging and testing use only.
 */
 static void filestatFunc(
   sqlite3_context *context,
@@ -3231,7 +3309,7 @@ static void filestatFunc(
       rc = sqlite3OsFileControl(fd, SQLITE_FCNTL_FILESTAT, pStr);
       if( rc ) sqlite3_str_append(pStr, "null", 4);
       fd = sqlite3PagerJrnlFile(pPager);
-      if( fd && fd->pMethods!=0 ){
+      if( fd && fd->pMethods!=0 && fd->pMethods->xFileControl!=0 ){
         sqlite3_str_appendall(pStr, ",\"journal\":");
         rc = sqlite3OsFileControl(fd, SQLITE_FCNTL_FILESTAT, pStr);
         if( rc ) sqlite3_str_append(pStr, "null", 4);

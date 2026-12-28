@@ -1030,7 +1030,7 @@ static int rbuObjIterFirst(sqlite3rbu *p, RbuObjIter *pIter){
 
   if( rc==SQLITE_OK ){
     rc = prepareAndCollectError(p->dbMain, &pIter->pIdxIter, &p->zErrmsg,
-        "SELECT name, rootpage, sql IS NULL OR substr(8, 6)=='UNIQUE' "
+        "SELECT name, rootpage, sql IS NULL OR substr(sql, 8, 6)=='UNIQUE' "
         "  FROM main.sqlite_schema "
         "  WHERE type='index' AND tbl_name = ?"
     );
@@ -2856,10 +2856,12 @@ static RbuState *rbuLoadState(sqlite3rbu *p){
         break;
 
       case RBU_STATE_TBL:
+        sqlite3_free(pRet->zTbl);
         pRet->zTbl = rbuStrndup((char*)sqlite3_column_text(pStmt, 1), &rc);
         break;
 
       case RBU_STATE_IDX:
+        sqlite3_free(pRet->zIdx);
         pRet->zIdx = rbuStrndup((char*)sqlite3_column_text(pStmt, 1), &rc);
         break;
 
@@ -2891,6 +2893,7 @@ static RbuState *rbuLoadState(sqlite3rbu *p){
         break;
 
       case RBU_STATE_DATATBL:
+        sqlite3_free(pRet->zDataTbl);
         pRet->zDataTbl = rbuStrndup((char*)sqlite3_column_text(pStmt, 1), &rc);
         break;
 
@@ -4362,7 +4365,7 @@ static void rbuEditErrmsg(sqlite3rbu *p){
   if( p->rc==SQLITE_CONSTRAINT && p->zErrmsg ){
     unsigned int i;
     size_t nErrmsg = strlen(p->zErrmsg);
-    for(i=0; i<(nErrmsg-8); i++){
+    for(i=0; i+8<nErrmsg; i++){
       if( memcmp(&p->zErrmsg[i], "rbu_imp_", 8)==0 ){
         int nDel = 8;
         while( p->zErrmsg[i+nDel]>='0' && p->zErrmsg[i+nDel]<='9' ) nDel++;
@@ -4947,14 +4950,15 @@ static int rbuVfsFileSize(sqlite3_file *pFile, sqlite_int64 *pSize){
   rc = p->pReal->pMethods->xFileSize(p->pReal, pSize);
 
   /* If this is an RBU vacuum operation and this is the target database,
-  ** pretend that it has at least one page. Otherwise, SQLite will not
-  ** check for the existence of a *-wal file. rbuVfsRead() contains 
-  ** similar logic.  */
+  ** pretend that it has exactly one page. Otherwise, SQLite will not
+  ** check for the existence of a *-wal file. The pager rounds a partial
+  ** page up, so the minimum page size works for all page sizes.
+  ** rbuVfsRead() contains similar logic.  */
   if( rc==SQLITE_OK && *pSize==0 
    && p->pRbu && rbuIsVacuum(p->pRbu) 
    && (p->openFlags & SQLITE_OPEN_MAIN_DB)
   ){
-    *pSize = 1024;
+    *pSize = 512;
   }
   return rc;
 }

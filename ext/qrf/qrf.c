@@ -766,6 +766,24 @@ static int qrfDisplayWidth(const char *zIn, sqlite3_int64 nByte, int *pnNL){
 }
 
 /*
+** Return true if the zero-terminated string zIn contains any character
+** that is more than one column wide.
+*/
+static int qrfHasWideChar(const char *zIn){
+  const unsigned char *z = (const unsigned char*)zIn;
+  while( z[0] ){
+    if( z[0]>=0xc0 ){
+      int u = 0;
+      z += sqlite3_qrf_decode_utf8(z, &u);
+      if( sqlite3_qrf_wcwidth(u)>1 ) return 1;
+    }else{
+      z++;
+    }
+  }
+  return 0;
+}
+
+/*
 ** Escape the text starting at byte iStart of pStr, if needed, using the
 ** escape encoding of eEsc, which is either QRF_ESC_Ascii or QRF_ESC_Symbol.
 ** The pStr string is modified appropriately.
@@ -811,7 +829,9 @@ static void qrfEscape(
   /* Make space to hold the escapes.  Copy the original text to the end
   ** of the available space. */
   if( eEsc==QRF_ESC_Symbol ) nCtrl *= 2;
-  sqlite3_str_appendchar(pStr, nCtrl, ' ');
+  if( nCtrl>0x7fffffff ) nCtrl = 0x7fffffff;
+  sqlite3_str_appendchar(pStr, (int)nCtrl, ' ');
+  if( sqlite3_str_errcode(pStr) ) return;
   zOut = (unsigned char*)sqlite3_str_value(pStr);
   if( zOut==0 ) return;
   zOut += iStart;
@@ -1014,6 +1034,49 @@ static void qrfEncodeText(Qrf *p, sqlite3_str *pOut, const char *zTxt){
       sqlite3_str_appendall(pOut, zTxt);
       break;
     }
+  }
+  if( p->spec.eEsc!=QRF_ESC_Off ){
+    qrfEscape(p->spec.eEsc, pOut, iStart);
+  }
+}
+
+/*
+** Append the n-byte BLOB a[] to pOut as a CSV field.  The rules for
+** quoting are the same as for text in qrfEncodeText(), except that
+** zero bytes are kept rather than ending the value.
+*/
+static void qrfEncodeCsvBlob(
+  Qrf *p,                    /* The formatter */
+  sqlite3_str *pOut,         /* Append the field here */
+  const unsigned char *a,    /* The BLOB content */
+  int n                      /* Number of bytes in a[] */
+){
+  int iStart = sqlite3_str_length(pOut);
+  const char *zSep = p->spec.zColumnSep;
+  int nSep = (int)strlen(zSep);
+  int bQuote = 0;
+  int i, j;
+  for(i=0; i<n && !bQuote; i++){
+    if( qrfCsvQuote[a[i]]
+     || (i+nSep<=n && memcmp(&a[i], zSep, nSep)==0)
+    ){
+      bQuote = 1;
+    }
+  }
+  if( !bQuote ){
+    sqlite3_str_append(pOut, (const char*)a, n);
+  }else{
+    sqlite3_str_append(pOut, "\"", 1);
+    for(i=j=0; i<n; i++){
+      if( a[i]=='"' ){
+        /* Write through the quote, then start the next run on that
+        ** same quote so that it comes out twice. */
+        sqlite3_str_append(pOut, (const char*)&a[j], i+1-j);
+        j = i;
+      }
+    }
+    sqlite3_str_append(pOut, (const char*)&a[j], n-j);
+    sqlite3_str_append(pOut, "\"", 1);
   }
   if( p->spec.eEsc!=QRF_ESC_Off ){
     qrfEscape(p->spec.eEsc, pOut, iStart);
@@ -1254,22 +1317,48 @@ static void qrfRenderValue(Qrf *p, sqlite3_str *pOut, int iCol){
           break;
         }
         default: {
-          const void *pBlob = sqlite3_column_blob(p->pStmt,iCol);
-          int nBlob = sqlite3_column_bytes(p->pStmt,iCol);
-          int rc;
-          qrfWrite(p);
-          if( nBlob==0 ){
-            /* no-op */
-          }else if( p->spec.eEsc==QRF_ESC_Off ){
-            rc = p->spec.xWrite(p->spec.pWriteArg,pBlob,nBlob);
-            if( rc ){
-              qrfError(p, rc, "Failed to write %d bytes of BLOB output", nBlob);
+          if( p->spec.eText==QRF_TEXT_Sql
+           || p->spec.eText==QRF_TEXT_Json
+           || p->spec.eText==QRF_TEXT_Tcl
+           || (p->spec.eBlob==QRF_BLOB_Auto && p->spec.eStyle==QRF_STYLE_Html)
+          ){
+            /* Quote the BLOB like text.  Do not use sqlite3_column_text()
+            ** because that would read the BLOB as UTF16 if the database
+            ** encoding is UTF16. */
+            const char *zBlob = sqlite3_column_blob(p->pStmt,iCol);
+            int nBlob = sqlite3_column_bytes(p->pStmt,iCol);
+            char *zTxt = sqlite3_mprintf("%.*s", nBlob, zBlob);
+            if( zTxt==0 ){
+              qrfOom(p);
+            }else{
+              qrfEncodeText(p, pOut, zTxt);
+              sqlite3_free(zTxt);
             }
+          }else if( p->spec.eText==QRF_TEXT_Csv ){
+            /* Unquoted CSV output of a BLOB cannot always be read back */
+            const unsigned char *a = sqlite3_column_blob(p->pStmt,iCol);
+            int nBlob = sqlite3_column_bytes(p->pStmt,iCol);
+            qrfEncodeCsvBlob(p, pOut, a, nBlob);
           }else{
-            sqlite3_str_append(pOut, pBlob, nBlob);
-            qrfEscape(p->spec.eEsc, pOut, 0);
+            const void *pBlob = sqlite3_column_blob(p->pStmt,iCol);
+            int nBlob = sqlite3_column_bytes(p->pStmt,iCol);
+            int rc;
             qrfWrite(p);
+            if( nBlob==0 ){
+              /* no-op */
+            }else if( p->spec.eEsc==QRF_ESC_Off ){
+              rc = p->spec.xWrite(p->spec.pWriteArg,pBlob,nBlob);
+              if( rc ){
+                qrfError(p, rc, "Failed to write %d bytes of BLOB output",
+                         nBlob);
+              }
+            }else{
+              sqlite3_str_append(pOut, pBlob, nBlob);
+              qrfEscape(p->spec.eEsc, pOut, 0);
+              qrfWrite(p);
+            }
           }
+          break;
         }
       }
       break;
@@ -2196,6 +2285,17 @@ static void qrfColumnar(Qrf *p){
       if( p->spec.nWrap>0 && w>p->spec.nWrap ){
         w = p->spec.nWrap;
         data.bMultiRow = 1;
+        if( w==1 ){
+          /* A double-wide character needs a column at least 2 wide, so
+          ** that qrfWrapLine() always makes progress. */
+          int jj;
+          for(jj=i; jj<data.n; jj+=nColumn){
+            if( qrfHasWideChar(data.az[jj]) ){
+              w = 2;
+              break;
+            }
+          }
+        }
       }
     }else if( (data.bMultiRow==0 || w==1) && data.a[i].mxW>w ){
       data.bMultiRow = 1;
@@ -2323,6 +2423,7 @@ static void qrfColumnar(Qrf *p){
         int iNext = 0;
         int nWS;
         qrfWrapLine(data.a[j].z, data.a[j].w, bWW, &nThis, &nWide, &iNext);
+        assert( iNext>0 || data.a[j].z[0]==0 );
         nWS = data.a[j].w - nWide;
         qrfPrintAligned(p->pOut, &data.a[j], nThis, nWS);
         data.a[j].z += iNext;
@@ -3026,6 +3127,13 @@ qrf_reinit:
       break;
     }
   }
+  if( p->spec.zFpFmt==0
+   && (p->spec.eText==QRF_TEXT_Sql || p->spec.eText==QRF_TEXT_Json)
+  ){
+    /* If the output mode is quoted SQL or Json, add the zero-pad flag
+    ** so that infinity is rendered as "9.0e+999" and NaN as "null" */
+    p->spec.zFpFmt = "%!0.17g";
+  }
   if( p->spec.eEsc==QRF_Auto ){
     if( p->spec.eText==QRF_TEXT_Csv ){
       p->spec.eEsc = QRF_ESC_Off;
@@ -3054,6 +3162,7 @@ qrf_reinit:
       case QRF_TEXT_Csv:  p->spec.eBlob = QRF_BLOB_Tcl;  break;
       case QRF_TEXT_Tcl:  p->spec.eBlob = QRF_BLOB_Tcl;  break;
       case QRF_TEXT_Json: p->spec.eBlob = QRF_BLOB_Json; break;
+      case QRF_TEXT_Html: p->spec.eBlob = QRF_BLOB_Auto; break;
       default:            p->spec.eBlob = QRF_BLOB_Text; break;
     }
   }
@@ -3245,8 +3354,10 @@ int sqlite3_format_query_result(
                                 qrf.nRow, zPlural);
             break;
           case QRF_STYLE_Insert:
-            sqlite3_str_appendf(qrf.pOut,"/* %lld row%s inserted */\n",
-                                qrf.nRow, zPlural);
+            /* Terminate any pending multi-row INSERT first */
+            sqlite3_str_appendf(qrf.pOut,"%s/* %lld row%s inserted */\n",
+                                qrf.u.nIns ? ";\n" : "", qrf.nRow, zPlural);
+            qrf.u.nIns = 0;
             break;
         }
       }

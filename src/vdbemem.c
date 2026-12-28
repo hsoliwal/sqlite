@@ -681,8 +681,12 @@ static SQLITE_NOINLINE int sqlite3MemRealValueRCSlowPath(
   int rc = SQLITE_OK;
   *pValue = 0.0;
   if( pMem->enc==SQLITE_UTF8 ){
-    char *zCopy = sqlite3DbStrNDup(pMem->db, pMem->z, pMem->n);
+    /* Avoid sqlite3DbStrNDup() here because it requires a db pointer, and
+    ** sometimes pMem->db is NULL.  */
+    char *zCopy = sqlite3DbMallocRaw(pMem->db, pMem->n + 1);
     if( zCopy ){
+      memcpy(zCopy, pMem->z, pMem->n);
+      zCopy[pMem->n] = '\0';
       rc = sqlite3AtoF(zCopy, pValue);
       sqlite3DbFree(pMem->db, zCopy);
     }
@@ -725,8 +729,7 @@ static SQLITE_NOINLINE int sqlite3MemRealValueRCSlowPath(
 ** Invoke sqlite3AtoF() on the text value of pMem.  Write the
 ** translation of the text input into *pValue.
 **
-** The caller must ensure that pMem->db!=0 and that pMem is in
-** mode MEM_Str or MEM_Blob.
+** The caller must ensure that pMem is in mode MEM_Str or MEM_Blob.
 **
 ** Result code invariants:
 **
@@ -807,23 +810,27 @@ int sqlite3VdbeBooleanValue(Mem *pMem, int ifNull){
 ** has no fractional part and if the value can be exactly expressed
 ** as a signed 64-bit integer.
 **
-** The bFromText parameter is true if the MEM was originally text.
-** If the value was originally text then this routine will not convert
-** -9223372036854775808.0 into -9223372036854775808 because if the value
-** was originally text, it would have been converted into an integer
-** already, and since it was not, that means that the original text
-** content had the last four significant digits greater than "5808"
-** and the hence the text value was not really -9223372036854775808.0
-** but rather some nearby value that happens to have the same IEEE 754
-** representation. We don't want text '-9223372036854775900.0' to get
-** converted into -9223372036854775808.
+** If the INTAFF_FROMTEXT bit of eFlags is set, that means the MEM was
+** originally text.  If the value was originally text then this routine will
+** not convert -9223372036854775808.0 into -9223372036854775808 because if
+** the value was originally text, it would have been converted into an
+** integer already, and since it was not, that means that the original text
+** content had the last four significant digits greater than "5808" and the
+** hence the text value was not really -9223372036854775808.0 but rather some
+** nearby value that happens to have the same IEEE 754 representation.  We
+** don't want text '-9223372036854775900.0' to get converted into
+** -9223372036854775808.
 **
-** But if bFromText is false, then the value started out as REAL and
+** But if INTAFF_FROMTEXT is clear, then the value started out as REAL and
 ** so it is ok to convert -9223372036854775808.0 into -9223372036854775808
 ** in that case, because -9223372036854775808.0 is the exact value of
 ** the underlying IEEE 754 representation.
+**
+** If the INTAFF_KEEPNEGZERO bit of eFlags is set, then -0.0 is left as
+** a REAL so that its sign is preserved.  REAL affinity uses this.  Other
+** affinities convert -0.0 into integer 0.
 */
-void sqlite3VdbeIntegerAffinity(Mem *pMem, int bFromText){
+void sqlite3VdbeIntegerAffinity(Mem *pMem, int eFlags){
   assert( pMem!=0 );
   assert( pMem->flags & (MEM_Real|MEM_IntReal) );
   assert( !sqlite3VdbeMemIsRowSet(pMem) );
@@ -840,13 +847,12 @@ void sqlite3VdbeIntegerAffinity(Mem *pMem, int bFromText){
     **    (1) the round-trip conversion real->int->real is a no-op, and
     **    (2) The integer is neither the largest nor the smallest
     **        possible integer (ticket #3922)
-    **
-    ** The second and third terms in the following conditional enforces
-    ** the second condition under the assumption that addition overflow causes
-    ** values to wrap around.
+    **    (3) The KEEPNEGZERO flag is set and the value is not -0.0
     */
-    if( pMem->u.r==ix && ix<LARGEST_INT64
-     && (!bFromText || ix>SMALLEST_INT64)
+    if( pMem->u.r==ix                                                   /* 1 */
+     && ix<LARGEST_INT64                                                /* 2a */
+     && ((eFlags & INTAFF_FROMTEXT)==0 || ix>SMALLEST_INT64)            /* 2b */
+     && (ix || (eFlags & INTAFF_KEEPNEGZERO)==0 || !signbit(pMem->u.r)) /* 3 */
     ){
       pMem->u.i = ix;
       MemSetTypeFlag(pMem, MEM_Int);
@@ -950,6 +956,7 @@ int sqlite3VdbeMemNumerify(Mem *pMem){
 ** used (for example) to implement the SQL "cast()" operator.
 */
 int sqlite3VdbeMemCast(Mem *pMem, u8 aff, u8 encoding){
+  pMem->flags &= ~MEM_FromBind;      /* A CAST is not a bound parameter */
   if( pMem->flags & MEM_Null ) return SQLITE_OK;
   switch( aff ){
     case SQLITE_AFF_BLOB: {   /* Really a cast to BLOB */
@@ -982,7 +989,14 @@ int sqlite3VdbeMemCast(Mem *pMem, u8 aff, u8 encoding){
       sqlite3ValueApplyAffinity(pMem, SQLITE_AFF_TEXT, encoding);
       assert( pMem->flags & MEM_Str || pMem->db->mallocFailed );
       pMem->flags &= ~(MEM_Int|MEM_Real|MEM_IntReal|MEM_Blob|MEM_Zero);
-      if( encoding!=SQLITE_UTF8 ) pMem->n &= ~1;
+      if( encoding!=SQLITE_UTF8
+       && (pMem->flags & MEM_Str)!=0
+       && (pMem->n & 1)!=0
+      ){
+        /* Drop the final byte of an odd-length UTF16 string. */
+        pMem->n--;
+        pMem->flags &= ~MEM_Term;
+      }
       rc = sqlite3VdbeChangeEncoding(pMem, encoding);
       if( rc ) return rc;
       sqlite3VdbeMemZeroTerminateIfAble(pMem);
@@ -1368,6 +1382,10 @@ int sqlite3VdbeMemSetStr(
     testcase( nAlloc==0 );
     testcase( nAlloc==31 );
     testcase( nAlloc==32 );
+#if SQLITE_MAX_LENGTH>=2147483646
+    /* Do not let the allocation size overflow an int. */
+    if( nAlloc>SQLITE_MAX_ALLOCATION_SIZE ) return SQLITE_NOMEM_BKPT;
+#endif
     if( sqlite3VdbeMemClearAndResize(pMem, (int)MAX(nAlloc,32)) ){
       return SQLITE_NOMEM_BKPT;
     }
@@ -1453,6 +1471,10 @@ int sqlite3VdbeMemSetText(
     i64 nAlloc = nByte + 1;
     testcase( nAlloc==31 );
     testcase( nAlloc==32 );
+#if SQLITE_MAX_LENGTH>=2147483647
+    /* Do not let the allocation size overflow an int. */
+    if( nAlloc>SQLITE_MAX_ALLOCATION_SIZE ) return SQLITE_NOMEM_BKPT;
+#endif
     if( sqlite3VdbeMemClearAndResize(pMem, (int)MAX(nAlloc,32)) ){
       return SQLITE_NOMEM_BKPT;
     }
@@ -1795,7 +1817,7 @@ static int valueFromFunction(
     rc = sqlite3VdbeChangeEncoding(pVal, enc);
     if( NEVER(rc==SQLITE_OK && sqlite3VdbeMemTooBig(pVal)) ){
       rc = SQLITE_TOOBIG;
-      pCtx->pParse->nErr++;
+      sqlite3ParseErrorIncr(pCtx->pParse);
     }
   }
 

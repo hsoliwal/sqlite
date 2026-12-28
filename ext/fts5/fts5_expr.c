@@ -487,6 +487,7 @@ int sqlite3Fts5ExprAnd(Fts5Expr **pp1, Fts5Expr *p2){
     *pp1 = p2;
   }
 
+  sqlite3_free(sParse.zErr);
   return sParse.rc;
 }
 
@@ -932,7 +933,16 @@ static int fts5ExprNearTest(
         if( bMatch==0 ) break;
       }else{
         Fts5IndexIter *pIter = pPhrase->aTerm[0].pIter;
-        fts5BufferSet(&rc, &pPhrase->poslist, pIter->nData, pIter->pData);
+        Fts5Buffer *pBuf = &pPhrase->poslist;
+
+        /* Add zero padding following the position list, so that decoding a
+        ** corrupt list that ends with a truncated varint does not read past
+        ** the end of the buffer.  */
+        pBuf->n = 0;
+        if( 0==fts5BufferGrow(&rc, pBuf, pIter->nData+FTS5_DATA_ZERO_PADDING) ){
+          fts5BufferSet(&rc, pBuf, pIter->nData, pIter->pData);
+          memset(&pBuf->p[pBuf->n], 0, FTS5_DATA_ZERO_PADDING);
+        }
       }
     }
 
