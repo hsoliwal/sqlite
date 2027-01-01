@@ -180,6 +180,9 @@ void sqlite3TableAffinity(Vdbe *v, Table *pTab, int iReg){
   int i;
   char *zColAff;
   if( pTab->tabFlags & TF_Strict ){
+    /* OP_TypeCheck can raise an SQLITE_CONSTRAINT_DATATYPE error after
+    ** some rows have already been changed. */
+    sqlite3MayAbort(sqlite3VdbeParser(v));
     if( iReg==0 ){
       /* Move the previous opcode (which should be OP_MakeRecord) forward
       ** by one slot and insert a new OP_TypeCheck where the current
@@ -215,6 +218,7 @@ void sqlite3TableAffinity(Vdbe *v, Table *pTab, int iReg){
   if( i ){
     if( iReg ){
       sqlite3VdbeAddOp4(v, OP_Affinity, iReg, i, 0, zColAff, i);
+      sqlite3VdbeChangeP5(v, 1);
     }else{
       assert( sqlite3VdbeGetLastOp(v)->opcode==OP_MakeRecord
               || sqlite3VdbeDb(v)->mallocFailed );
@@ -428,7 +432,7 @@ static int autoIncBegin(
      || NEVER(IsVirtual(pSeqTab))
      || pSeqTab->nCol!=2
     ){
-      pParse->nErr++;
+      sqlite3ParseErrorIncr(pParse);
       pParse->rc = SQLITE_CORRUPT_SEQUENCE;
       return 0;
     }
@@ -605,10 +609,13 @@ void sqlite3MultiValuesEnd(Parse *pParse, Select *pVal){
 /*
 ** Return true if all expressions in the expression-list passed as the
 ** only argument are both constant and have no affinity.
+**
+** Names have not been resolved yet, so treat an IS or IS NOT operator
+** as not constant, in case "true" or "false" is really a column name.
 */
 static int exprListIsNoAffinity(Parse *pParse, ExprList *pRow){
   int ii;
-  if( sqlite3ExprListIsConstant(pParse, pRow, 0)==0 ) return 0;
+  if( sqlite3ExprListIsConstant(pParse, pRow)==0 ) return 0;
   for(ii=0; ii<pRow->nExpr; ii++){
     Expr *pExpr = pRow->a[ii].pExpr;
     assert( pExpr->op!=TK_RAISE );
@@ -694,7 +701,7 @@ Select *sqlite3MultiValues(Parse *pParse, Select *pLeft, ExprList *pRow){
 
   if( pParse->bHasWith                   /* condition (a) above */
    || pParse->db->init.busy              /* condition (b) above */
-   || sqlite3ExprListIsConstant(pParse, pRow, 1)==0   /* condition (c) above */
+   || sqlite3ExprListIsConstant(pParse, pRow)==0      /* condition (c) above */
    || (pLeft->pSrc->nSrc==0 &&
        exprListIsNoAffinity(pParse,pLeft->pEList)==0) /* condition (d) above */
    || exprListHasCollate(pRow)                        /* condition (e) above */
@@ -1241,19 +1248,25 @@ void sqlite3Insert(
   */
   if( pColumn==0 && nColumn>0 ){
     ipkColumn = pTab->iPKey;
-#ifndef SQLITE_OMIT_GENERATED_COLUMNS
-    if( ipkColumn>=0 && (pTab->tabFlags & TF_HasGenerated)!=0 ){
+    if( ipkColumn>=0 && (pTab->tabFlags & (TF_HasGenerated|TF_HasHidden))!=0 ){
       testcase( pTab->tabFlags & TF_HasVirtual );
       testcase( pTab->tabFlags & TF_HasStored );
+#ifdef SQLITE_ENABLE_HIDDEN_COLUMNS
+      testcase( pTab->tabFlags & TF_HasHidden );
+#endif
       for(i=ipkColumn-1; i>=0; i--){
-        if( pTab->aCol[i].colFlags & COLFLAG_GENERATED ){
+        if( pTab->aCol[i].colFlags & COLFLAG_NOINSERT ){
           testcase( pTab->aCol[i].colFlags & COLFLAG_VIRTUAL );
           testcase( pTab->aCol[i].colFlags & COLFLAG_STORED );
+#ifdef SQLITE_ENABLE_HIDDEN_COLUMNS
+          testcase( pTab->aCol[i].colFlags & COLFLAG_HIDDEN );
+#else
+          assert( (pTab->aCol[i].colFlags & COLFLAG_HIDDEN)==0 );
+#endif
           ipkColumn--;
         }
       }
     }
-#endif
 
     /* Make sure the number of columns in the source data matches the number
     ** of columns to be inserted into the table.
@@ -3001,7 +3014,10 @@ int sqlite3_xferopt_count;
 ** for index pDest in an insert transfer optimization.  The rules
 ** for a compatible index:
 **
-**    *   The index is over the same set of columns
+**    *   The index is over the same set of columns, in the same order,
+**        including the columns that follow the key (the PRIMARY KEY
+**        columns of a WITHOUT ROWID table or the other columns of its
+**        PRIMARY KEY index), since those determine the record layout
 **    *   The same DESC and ASC markings occurs on all columns
 **    *   The same onError processing (OE_Abort, OE_Ignore, etc)
 **    *   The same collating sequence on each column
@@ -3017,7 +3033,10 @@ static int xferCompatibleIndex(Index *pDest, Index *pSrc){
   if( pDest->onError!=pSrc->onError ){
     return 0;   /* Different conflict resolution strategies */
   }
-  for(i=0; i<pSrc->nKeyCol; i++){
+  if( IsPrimaryKeyIndex(pDest)!=IsPrimaryKeyIndex(pSrc) ){
+    return 0;
+  }
+  for(i=0; i<pSrc->nColumn; i++){
     if( pSrc->aiColumn[i]!=pDest->aiColumn[i] ){
       return 0;   /* Different columns indexed */
     }
@@ -3340,7 +3359,11 @@ static int xferOptimization(
     return 0;  /* xfer opt does not play well with PRAGMA count_changes */
   }
 #ifndef SQLITE_OMIT_AUTHORIZATION
-  if( db->xAuth ){
+  /* Verify that the source table may be read.  Skip this for VACUUM,
+  ** which copies the content of every table unchanged, and which would
+  ** otherwise fall back to a copy that sets IGNOREd columns to NULL.
+  */
+  if( db->xAuth && (db->mDbFlags & DBFLAG_Vacuum)==0 ){
     int iDb = sqlite3SchemaToIndex(db, pSrc->pSchema);
     if( sqlite3AuthCheck(pParse, SQLITE_SELECT, 0, 0, 0) ) return 0;
     for(i=0; i<pSrc->nCol; i++){

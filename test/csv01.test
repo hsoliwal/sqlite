@@ -205,6 +205,20 @@ do_catchsql_test 4.3 {
   USING csv(filename='FileDoesNotExist.csv');
 } {1 {cannot open 'FileDoesNotExist.csv' for reading}}
 
+# 2026-12-04 https://sqlite.org/bugs/forumpost/6a78b2d95e
+# Memory leak when a cursor is opened on a file that cannot be read.
+#
+do_execsql_test 4.3.1 {
+  CREATE VIRTUAL TABLE temp.t4_3 USING csv(
+    filename='FileDoesNotExist.csv', columns=3);
+}
+do_catchsql_test 4.3.2 {
+  SELECT * FROM t4_3;
+} {1 {cannot open 'FileDoesNotExist.csv' for reading}}
+do_execsql_test 4.3.3 {
+  DROP TABLE t4_3;
+}
+
 # 2018-06-02
 # Problem with single-column CSV support reported on the mailing list
 # by Trent W. Buck.
@@ -296,5 +310,28 @@ do_execsql_test 9.0 {
 5,6,');
   SELECT * FROM temp.t1;
 } {1 2 {} 5 6 {}}
+
+# Bug 2026-12-26T20:59:20Z: Missing columns are NULL, but a field that is
+# present and empty is an empty string, even at the end of the input.
+#
+do_execsql_test 9.1 {
+  CREATE VIRTUAL TABLE temp.t2 USING csv(data='apple,2', columns=4);
+  SELECT * FROM temp.t2;
+} {apple 2 NULL NULL}
+do_execsql_test 9.2 {
+  CREATE VIRTUAL TABLE temp.t3 USING csv(
+    data=
+'1,2,3,4
+5,
+6
+7,8,,
+9,',
+    columns=4);
+  SELECT * FROM temp.t3;
+} {1 2 3 4 5 {} NULL NULL 6 NULL NULL NULL 7 8 {} {} 9 {} NULL NULL}
+do_execsql_test 9.3 {
+  CREATE VIRTUAL TABLE temp.t4 USING csv(data='1,2,', columns=2);
+  SELECT * FROM temp.t4;
+} {1 2}
 
 finish_test

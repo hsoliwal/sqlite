@@ -94,6 +94,41 @@ SELECT 'xyz123' AS a, 2 AS b;
 │ 3 │   │
 ╰───┴───╯
 END
+
+# A double-wide character with --wrap 1 must widen the column to 2.
+# This used to loop forever with --limits off.
+.testcase 122
+.mode box --wrap 1 --limits off
+SELECT 'a中b' AS a, 'xyz' AS b;
+.check <<END
+╭────┬───╮
+│ a  │ b │
+╞════╪═══╡
+│ a  │ x │
+│ 中 │ y │
+│ b  │ z │
+╰────┴───╯
+END
+.testcase 123
+.mode box --wrap 1 --linelimit 5
+SELECT '中' AS x;
+.check <<END
+╭────╮
+│ x  │
+╞════╡
+│ 中 │
+╰────╯
+END
+.testcase 124
+.mode box --wrap 1 --limits off
+SELECT 'ab' AS '中';
+.check <<END
+╭────╮
+│ 中 │
+╞════╡
+│ ab │
+╰────╯
+END
 .testcase 130
 .mode tty -wrap 10
 .mode
@@ -697,6 +732,13 @@ SELECT * FROM tbl1;
 INSERT INTO new_table VALUES('hello!',10);
 INSERT INTO new_table VALUES('goodbye',20);
 END
+.testcase 705
+VALUES(123,'xyz'),(1e300*1e300,-1e300*1e300),(NULL,9e999*0.0);
+.check <<END
+INSERT INTO new_table VALUES(123,'xyz');
+INSERT INTO new_table VALUES(9.0e+999,-9.0e+999);
+INSERT INTO new_table VALUES(NULL,NULL);
+END
 .testcase 710
 .mode insert new_table --titles on
 SELECT * FROM tbl1;
@@ -1174,4 +1216,174 @@ SELECT if(a,'yes','') AS 'quoted?', b AS string FROM t2 ORDER BY rowid;
 │         │ x10         │
 │         │ 1x10        │
 ╰─────────┴─────────────╯
+END
+
+# Bug 2026-11-21T02:47:14Z
+#
+# The words "csv", "html", "tcl", and "json" are both mode names and
+# arguments to --quote.  Following --quote, they change only the quoting
+# of the current mode.  A mode name that is not a quoting keyword still
+# selects a new mode.
+#
+.open :memory:
+CREATE TABLE t1(a,b);
+INSERT INTO t1 VALUES('<"x">',5);
+.mode box
+.testcase 1700
+.mode --quote json
+SELECT a, b FROM t1;
+.check <<END
+╭───────────┬───╮
+│     a     │ b │
+╞═══════════╪═══╡
+│ "<\"x\">" │ 5 │
+╰───────────┴───╯
+END
+.mode box
+.testcase 1710
+.mode --quote html
+SELECT a, b FROM t1;
+.check <<END
+╭───────────────────────┬───╮
+│           a           │ b │
+╞═══════════════════════╪═══╡
+│ &lt;&quot;x&quot;&gt; │ 5 │
+╰───────────────────────┴───╯
+END
+.mode box
+.testcase 1720
+.mode --quote csv
+SELECT a, b FROM t1;
+.check <<END
+╭───────────┬───╮
+│     a     │ b │
+╞═══════════╪═══╡
+│ "<""x"">" │ 5 │
+╰───────────┴───╯
+END
+.mode box
+.testcase 1730
+.mode --quote tcl
+SELECT a, b FROM t1;
+.check <<END
+╭───────────┬───╮
+│     a     │ b │
+╞═══════════╪═══╡
+│ "<\"x\">" │ 5 │
+╰───────────┴───╯
+END
+.mode box
+.testcase 1740
+.mode --quote list
+SELECT a, b FROM t1;
+.check '<"x">|5'
+
+# Bug https://sqlite.org/bugs/forumpost/3ade505a97
+# BLOB values must be rendered validly in JSON and INSERT output even if
+# the text-quoting mode is changed.
+#
+.mode --reset json
+.mode --quote relaxed
+.testcase 1800
+SELECT -42 AS id, X'4142' AS raw;
+.check <<END
+[{"id":-42,"raw":"\u0041\u0042"}]
+END
+.mode --reset jobject
+.mode --quote sql
+.testcase 1810
+SELECT X'4142' AS raw;
+.check <<END
+{"raw":"\u0041\u0042"}
+END
+.mode --reset insert
+.mode --quote off
+.testcase 1820
+SELECT X'4142' AS raw;
+.check "INSERT INTO tab VALUES(x'4142');"
+
+# 2026-11-25 - Improved error message for --blob-quote
+# and --border
+#
+.testcase 1900
+.mode html --blob-quote xyzzy
+.check <<END
+Error: .mode html --blob-quote xyzzy
+Error:                         ^--- unknown blob format
+Error: should be auto, text, sql, hex, tcl, json, or size
+END
+.testcase 1910
+.mode box --border xyzzy
+.check <<END
+Error: .mode box --border xyzzy
+Error:                    ^--- unknown border
+Error: should be auto, off, or on
+END
+
+# 2026-11-28 jatom mode
+#
+.testcase 2000
+.mode --reset jatom
+VALUES(123,'four',5.6,null,1e300*1e300,-1e300*1e300,0.0*9e999);
+.check 123,"four",5.6,null,9.0e+999,-9.0e+999,null
+
+# Bug 2026-12-05T03:05:51Z sqlite.org/bugs/info/ad27b7b00b
+# BLOBs in csv and tabs modes must be quoted like text with the same
+# bytes, so that the output can be read back.
+#
+.mode --reset csv
+.testcase 2100
+SELECT CAST(x'4422' AS TEXT), x'4422';
+.check '"D""","D"""'
+.testcase 2110
+SELECT x'612c62', x'616263', x'';
+.check '"a,b",abc,'
+.testcase 2120
+SELECT x'22410a';
+.check <<END
+"""A
+"
+END
+.mode --reset tabs
+.testcase 2130
+SELECT CAST(x'61093c623e' AS TEXT), x'61093c623e', x'612c62';
+.check "\"a\t<b>\"\t\"a\t<b>\"\ta,b"
+
+# Bug 2026-12-26T20:55:48Z: With "--blob-quote text", a BLOB must be quoted
+# like text in the json, insert, quote, and tcl modes.
+#
+.mode --reset json --blob-quote text
+.testcase 2200
+SELECT 1 AS a, x'616263' AS b, x'61225c0a' AS c, x'' AS d;
+.check '[{"a":1,"b":"abc","c":"a\"\\\n","d":""}]'
+.mode --reset insert t1 --blob-quote text
+.testcase 2210
+SELECT 1, x'616263', x'612762', x'';
+.check "INSERT INTO t1 VALUES(1,'abc','a''b','');"
+.mode --reset quote --blob-quote text
+.testcase 2220
+SELECT x'35', x'612762';
+.check "'5','a''b'"
+.mode --reset tcl --blob-quote text
+.testcase 2230
+SELECT x'35', x'612262';
+.check '"5" "a\"b"'
+
+# A BLOB shown as text is UTF8 even if the database encoding is UTF16.
+#
+.open :memory:
+PRAGMA encoding=UTF16;
+CREATE TABLE t2(x);
+INSERT INTO t2 VALUES(x'613c62');
+.mode --reset json --blob-quote text
+.testcase 2240
+SELECT x FROM t2;
+.check '[{"x":"a<b"}]'
+.mode --reset html --titles off
+.testcase 2250
+SELECT x FROM t2;
+.check <<END
+<tr>
+<td>a&lt;b
+</tr>
 END

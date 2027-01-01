@@ -1413,7 +1413,7 @@ static void summarize_one_table(const char *zTab, FILE *out){
   }
 
   /* Build the comparison query */
-  for(n2=n; az[n2]; n2++){}
+  for(n2=n; az2[n2]; n2++){}
   sqlite3_str_appendf(pSql, "SELECT 1, count(*)");
   if( n2==nPk2 ){
     sqlite3_str_appendf(pSql, ", 0\n");
@@ -1421,6 +1421,11 @@ static void summarize_one_table(const char *zTab, FILE *out){
     zSep = ", sum(";
     for(i=nPk; az[i]; i++){
       sqlite3_str_appendf(pSql, "%sA.%s IS NOT B.%s", zSep, az[i], az[i]);
+      zSep = " OR ";
+    }
+    /* A column that only the second database has is changed if not NULL. */
+    for(; az2[i]; i++){
+      sqlite3_str_appendf(pSql, "%sB.%s IS NOT NULL", zSep, az2[i]);
       zSep = " OR ";
     }
     sqlite3_str_appendf(pSql, ")\n");
@@ -1554,6 +1559,9 @@ static void putValue(FILE *out, sqlite3_stmt *pStmt, int k){
 
 /*
 ** Generate a CHANGESET for all differences from main.zTab to aux.zTab.
+**
+** Rows that have a NULL in any PRIMARY KEY column are ignored, as they are
+** by the session extension.
 */
 static void changeset_one_table(const char *zTab, FILE *out){
   sqlite3_stmt *pStmt;          /* SQL statment */
@@ -1632,7 +1640,11 @@ static void changeset_one_table(const char *zTab, FILE *out){
                         zSep, azCol[aiPk[i]], azCol[aiPk[i]]);
     zSep = " AND";
   }
-  sqlite3_str_appendf(pSql, ")\n UNION ALL\n");
+  sqlite3_str_appendf(pSql, ")");
+  for(i=0; i<nPk; i++){
+    sqlite3_str_appendf(pSql, "\n   AND A.%s IS NOT NULL", azCol[aiPk[i]]);
+  }
+  sqlite3_str_appendf(pSql, "\n UNION ALL\n");
   sqlite3_str_appendf(pSql, "SELECT %d", SQLITE_INSERT);
   for(i=0; i<nCol; i++){
     if( aiFlg[i] ){
@@ -1649,8 +1661,11 @@ static void changeset_one_table(const char *zTab, FILE *out){
                         zSep, azCol[aiPk[i]], azCol[aiPk[i]]);
     zSep = " AND";
   }
-  sqlite3_str_appendf(pSql, ")\n");
-  sqlite3_str_appendf(pSql, " ORDER BY");
+  sqlite3_str_appendf(pSql, ")");
+  for(i=0; i<nPk; i++){
+    sqlite3_str_appendf(pSql, "\n   AND B.%s IS NOT NULL", azCol[aiPk[i]]);
+  }
+  sqlite3_str_appendf(pSql, "\n ORDER BY");
   zSep = " ";
   for(i=0; i<nPk; i++){
     sqlite3_str_appendf(pSql, "%s %d", zSep, aiPk[i]+2);
@@ -1909,6 +1924,10 @@ static void shell_complete_sql(
 /*
 ** Return the text of an SQL statement that itself returns the list of
 ** tables to process within the database.
+**
+** Table names are case-insensitive, so the UNION uses NOCASE to avoid
+** processing a table twice when its name differs only in case between
+** the two databases.
 */
 const char *all_tables_sql(){
   if( g.bHandleVtab ){
@@ -1936,7 +1955,7 @@ const char *all_tables_sql(){
     assert( rc==SQLITE_OK );
   
     return 
-      "SELECT name FROM main.sqlite_schema\n"
+      "SELECT name COLLATE nocase AS name FROM main.sqlite_schema\n"
       " WHERE type='table' AND (\n"
       "    module_name(sql) IS NULL OR \n"
       "    module_name(sql) IN (SELECT module FROM temp.tblmap)\n"
@@ -1955,15 +1974,15 @@ const char *all_tables_sql(){
         "FROM aux.sqlite_schema AS a, temp.tblmap AS b \n"
         "WHERE module_name(a.sql) = b.module\n" 
       " )\n"
-      " ORDER BY name";
+      " ORDER BY name COLLATE binary";
   }else{
     return
-      "SELECT name FROM main.sqlite_schema\n"
+      "SELECT name COLLATE nocase AS name FROM main.sqlite_schema\n"
       " WHERE type='table' AND sql NOT LIKE 'CREATE VIRTUAL%%'\n"
       " UNION\n"
       "SELECT name FROM aux.sqlite_schema\n"
       " WHERE type='table' AND sql NOT LIKE 'CREATE VIRTUAL%%'\n"
-      " ORDER BY name";
+      " ORDER BY name COLLATE binary";
   }
 }
 

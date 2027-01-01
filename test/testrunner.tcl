@@ -360,6 +360,7 @@ switch -nocase -glob -- $tcl_platform(os) {
 }
 set TRG(testfixture-fullpath) [file join $dir $TRG(testfixture)]
 set TRG(shell-fullpath) [file join $dir $TRG(shell)]
+set TRG(rsync) "sqlite3_rsync[file extension $TRG(shell)]"
 set TRG(interp) [info nameofexec]
 #-------------------------------------------------------------------------
 
@@ -1402,6 +1403,7 @@ proc add_tcl_jobs {build config patternlist {shelldepid ""}} {
 
     set depid [lindex $build 0]
     if {$shelldepid!="" && [lsearch $lProp shell]>=0} { set depid $shelldepid }
+    if {$shelldepid!="" && [lsearch $lProp rsync]>=0} { set depid RSYNC }
 
     incr ntcljob
     add_job                            \
@@ -1514,6 +1516,9 @@ proc add_c_jobs {buildname patternlist} {
   foreach f [glob -nocomplain $dir/*.c] {
     set prg [string range [file tail $f] 0 end-2]
 
+    # Programs named unix-*.c only run on unix.
+    if {$TRG(platform)=="win" && [string match unix-* $prg]} continue
+
     set cmd ""
     if {$TRG(platform)=="win"} {
       foreach cp {sqlite3.lo *.h *.c} {
@@ -1559,6 +1564,29 @@ proc add_shell_build_job {buildname dirname depid} {
   return [
     add_build_job $buildname $TRG(shell) $copycmd $depid
   ]
+}
+
+# If any job added for build $bld waits on "RSYNC" (a test script with
+# the "rsync" property), add a job to build sqlite3_rsync for it and copy
+# the program next to its testfixture, and make those jobs wait on that.
+#
+proc add_rsync_build_job {bld} {
+  global TRG
+  if {![trdb one "SELECT EXISTS(SELECT 1 FROM jobs WHERE depid='RSYNC')"]} {
+    return
+  }
+  set dirname [lindex $bld 1]
+  if {$TRG(platform)=="win"} {
+    set path [string map {/ \\} "$dirname/"]
+    set copycmd "xcopy $TRG(rsync) $path"
+  } else {
+    set copycmd "cp $TRG(rsync) $dirname/"
+  }
+  set rbld [add_build_job [lindex $bld 2] $TRG(rsync) $copycmd [lindex $bld 0]]
+  set rbldid [lindex $rbld 0]
+  trdb eval {
+    UPDATE jobs SET depid=$rbldid WHERE depid='RSYNC'
+  }
 }
 
 
@@ -1697,6 +1725,7 @@ proc add_devtest_jobs {lBld patternlist} {
         UPDATE jobs SET depid=$sbldid WHERE depid='SHELL'
       }
     }
+    add_rsync_build_job $bld
 
   }
 }
@@ -1796,6 +1825,7 @@ proc add_jobs_from_cmdline {patternlist} {
             UPDATE jobs SET depid=$sbldid WHERE depid='SHELL'
           }
         }
+        add_rsync_build_job $bld
 
         add_c_jobs $b $patternlist
       }
@@ -2062,7 +2092,8 @@ proc launch_another_job {iJob} {
     set fd [open "|$TRG(runcmd) 2>@1" r]
     cd $pwd
 
-    fconfigure $fd -blocking false -translation binary
+    fconfigure $fd -blocking false -translation binary -encoding utf-8
+    catch {fconfigure $fd -profile replace}
     fileevent $fd readable [list script_input_ready $fd $iJob $job(jobid)]
   }
 

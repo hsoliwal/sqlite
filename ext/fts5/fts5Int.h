@@ -95,6 +95,14 @@ typedef sqlite3_uint64 u64;
 #define FTS5_MAX_TOKEN_SIZE 32768
 
 /*
+** Each time a blob is read from the %_data table, it is padded with this
+** many zero bytes. This makes it easier to decode the various record formats
+** without overreading if the records are corrupt.
+*/
+#define FTS5_DATA_ZERO_PADDING 8
+#define FTS5_DATA_PADDING 20
+
+/*
 ** Maximum number of prefix indexes on single FTS5 table. This must be
 ** less than 32. If it is set to anything large than that, an #error
 ** directive in fts5_index.c will cause the build to fail.
@@ -247,7 +255,7 @@ struct Fts5Config {
   char *zContentExprlist;
   Fts5TokenizerConfig t;
   int bLock;                      /* True when table is preparing statement */
-  
+  int bInsttokenQuery;            /* Current query uses fts5_insttoken() */
 
   /* Values loaded from the %_config table */
   int iVersion;                   /* fts5 file format 'version' */
@@ -261,7 +269,7 @@ struct Fts5Config {
   char *zRankArgs;                /* Arguments to rank function */
   int bSecureDelete;              /* 'secure-delete' */
   int nDeleteMerge;               /* 'deletemerge' */
-  int bPrefixInsttoken;           /* 'prefix-insttoken' */
+  int bInsttoken;                 /* 'insttoken' */
 
   /* If non-NULL, points to sqlite3_vtab.base.zErrmsg. Often NULL. */
   char **pzErrmsg;
@@ -335,7 +343,7 @@ struct Fts5Buffer {
   int nSpace;
 };
 
-int sqlite3Fts5BufferSize(int*, Fts5Buffer*, u32);
+int sqlite3Fts5BufferSize(int*, Fts5Buffer*, u64);
 void sqlite3Fts5BufferAppendVarint(int*, Fts5Buffer*, i64);
 void sqlite3Fts5BufferAppendBlob(int*, Fts5Buffer*, u32, const u8*);
 void sqlite3Fts5BufferAppendString(int *, Fts5Buffer*, const char*);
@@ -586,6 +594,7 @@ int sqlite3Fts5IndexIntegrityCheck(Fts5Index*, u64 cksum, int bUseCksum);
 int sqlite3Fts5IndexInit(sqlite3*);
 
 int sqlite3Fts5IndexSetCookie(Fts5Index*, int);
+int sqlite3Fts5IndexReadCookie(Fts5Index*, int*);
 
 /*
 ** Return the total number of entries read from the %_data table by 
@@ -773,6 +782,7 @@ int sqlite3Fts5StorageMerge(Fts5Storage *p, int nMerge);
 int sqlite3Fts5StorageReset(Fts5Storage *p);
 
 void sqlite3Fts5StorageReleaseDeleteRow(Fts5Storage*);
+int sqlite3Fts5StorageTokenizeError(Fts5Storage*);
 int sqlite3Fts5StorageFindDeleteRow(Fts5Storage *p, i64 iDel);
 
 /*

@@ -98,6 +98,7 @@ namespace eval trd {
     --with-debug --enable-all
     -DSQLITE_ENABLE_ORDERED_SET_AGGREGATES
     -DSQLITE_ENABLE_NORMALIZE
+    -DSQLITE_ENABLE_SANDBOX_FUNCTION
   }
   set build(All-O0) {
     -O0 --enable-all
@@ -269,6 +270,7 @@ namespace eval trd {
     -DBIONIC_IOCTL_NO_SIGNEDNESS_OVERLOAD
     -DSQLITE_ALLOW_ROWID_IN_VIEW
     -DSQLITE_ENABLE_BYTECODE_VTAB
+    -DSQLITE_ENABLE_SANDBOX_FUNCTION
     -Wno-unused-parameter
     -Werror
     -DUSE_PREAD64
@@ -481,7 +483,15 @@ proc trimscript {text} {
 
 proc make_sh_script {srcdir opts cflags makeOpts configOpts {targets {}}} {
 
-  set tcldir [::tcl::pkgconfig get libdir,install]
+  # If the $TCL_CONFIG_SH env var is set, as the canonical makefile
+  # does, and not empty, use the Tcl installation referred to by it.
+  # Otherwise use the one that this interpreter uses. This is
+  # significant for cross-compilation.
+  if {[info exists ::env(TCL_CONFIG_SH)] && $::env(TCL_CONFIG_SH) ne ""} {
+    set tcldir [file dirname [file normalize $::env(TCL_CONFIG_SH)]]
+  } else {
+    set tcldir [::tcl::pkgconfig get libdir,install]
+  }
   set myopts ""
   if {[info exists ::env(OPTS)]} {
     append myopts "# From environment variable:\n"

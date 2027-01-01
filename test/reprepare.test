@@ -96,6 +96,62 @@ do_reprepare_test 1.4 {
 }
 
 #-------------------------------------------------------------------------
+# Enhancement request https://sqlite.org/bugs/info/137ce663bd9369ef
+#
+# A new binding is compared with the value that the statement was prepared
+# with, not with the previous binding.  sqlite3_clear_bindings() does not
+# cause a reprepare by itself, so clearing the bindings and binding the
+# same value again does not reprepare the statement.
+#
+do_reprepare_test 1.5 {
+  SELECT a.nm, b.nm FROM t1 a, t1 b WHERE a.id=?1 AND b.id=a.id
+} {
+  { sqlite3_bind_int64 $stmt 1   1      } 1
+  { sqlite3_clear_bindings $stmt
+    sqlite3_bind_int64 $stmt 1   1      } 0
+  { sqlite3_clear_bindings $stmt
+    sqlite3_bind_int64 $stmt 1   1      } 0
+  { sqlite3_bind_int64 $stmt 1   5
+    sqlite3_bind_int64 $stmt 1   0      } 1
+  { sqlite3_bind_null  $stmt 1
+    sqlite3_bind_int64 $stmt 1   1      } 1
+  { sqlite3_clear_bindings $stmt        } 0
+  { sqlite3_bind_int64 $stmt 1   7      } 1
+  { sqlite3_bind_int64 $stmt 1   1
+    sqlite3_bind_int64 $stmt 1   8      } 1
+}
+
+# Parameters numbered 32 and higher follow the same rules as the others.
+#
+do_reprepare_test 1.6 {
+  SELECT a.nm, b.nm FROM t1 a, t1 b WHERE a.id=?40 AND b.id=a.id
+} {
+  { sqlite3_bind_int64 $stmt 40  5      } 0
+  { sqlite3_bind_int64 $stmt 40  5      } 0
+  { sqlite3_bind_int64 $stmt 40  6      } 0
+  { sqlite3_bind_int64 $stmt 40  1      } 1
+  { sqlite3_bind_int64 $stmt 40  0      } 0
+}
+
+# A LIMIT parameter, where any change causes a reprepare, does not affect
+# another parameter numbered 32 or higher.
+#
+do_test 1.7 {
+  set stmt [sqlite3_prepare_v2 db {
+    SELECT a.nm FROM t1 a, t1 b WHERE a.id=?34 AND b.id=a.id LIMIT ?33
+  } -1 dummy]
+  set res [list]
+  foreach {i v} {33 10  34 5  34 6  33 10  33 11  34 7} {
+    sqlite3_bind_int64 $stmt $i $v
+    sqlite3_step $stmt
+    sqlite3_reset $stmt
+    lappend res [sqlite3_stmt_status $stmt SQLITE_STMTSTATUS_REPREPARE 1]
+  }
+  sqlite3_finalize $stmt
+  set res
+} {1 0 0 0 1 0}
+
+#-------------------------------------------------------------------------
 # Test that if a variable is used both in a context where only a change
 # to or from a small integer requires a reprepare (an equality comparison)
 # and in a context where any change requires a reprepare (a LIMIT clause),
@@ -152,6 +208,40 @@ for {set ii 0} {$ii < 4} {incr ii} {
   } $val
 }
 
+
+#-------------------------------------------------------------------------
+# Test case from https://sqlite.org/bugs/forumpost/6255b0d3b7
+#
+# A statement reprepared after a schema change (CREATE INDEX of a partial
+# index on c='x') must be reprepared again when ?1 is rebound, as the new
+# plan depends on the value of ?1.
+#
+reset_db
+
+do_execsql_test 4.0 {
+  CREATE TABLE t1(a INTEGER PRIMARY KEY);
+  CREATE TABLE t2(b INT, c TEXT);
+  INSERT INTO t1 VALUES(1);
+  INSERT INTO t2 VALUES(1, 'x'), (1, 'y');
+}
+
+proc count_for {stmt val} {
+  sqlite3_bind_text $stmt 1 $val -1
+  sqlite3_step $stmt
+  set n [sqlite3_column_int $stmt 0]
+  sqlite3_reset $stmt
+  return $n
+}
+
+set stmt [sqlite3_prepare_v2 db {
+  SELECT count(*) FROM t1, t2 WHERE b=a AND c=?1
+} -1 dummy]
+
+do_test 4.1 { count_for $stmt x } 1
+do_execsql_test 4.2 { CREATE INDEX i2 ON t2(b) WHERE c='x' }
+do_test 4.3 { count_for $stmt x } 1
+do_test 4.4 { count_for $stmt y } 1
+sqlite3_finalize $stmt
 
 finish_test
 
